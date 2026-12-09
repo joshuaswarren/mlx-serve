@@ -59,6 +59,7 @@ const forcedReasoningBudget = @import("../chat/reasoning/request.zig").forcedRea
 const reasoningEffortFromWord = @import("../chat/reasoning/request.zig").reasoningEffortFromWord;
 const parseAnthropicOutputConfig = @import("../chat/reasoning/request.zig").parseAnthropicOutputConfig;
 const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking;
+const launchThinkingDefault = @import("../chat/reasoning/request.zig").launchThinkingDefault;
 const schemaMasksThinking = @import("../chat/reasoning/request.zig").schemaMasksThinking;
 const continuationRejectReason = @import("request_text.zig").continuationRejectReason;
 const joinedTextParts = @import("request_text.zig").joinedTextParts;
@@ -615,7 +616,7 @@ pub fn handleAnthropicMessages(
         return;
     };
     const request_effort = if (output_cfg.effort) |word| reasoningEffortFromWord(word, default_budget) else null;
-    const thinking = resolveThinking(gen, thinking_on, request_effort, config.defaultEnableThinking(chat_mod.declaresTools(root.get("tools"))), default_budget);
+    const thinking = resolveThinking(gen, thinking_on, request_effort, launchThinkingDefault(http_server.serverState().server_config.default_thinking, config.defaultEnableThinking(chat_mod.declaresTools(root.get("tools")))), default_budget);
     var enable_thinking = thinking.enable;
     const effort_word: ?[]const u8 = if (thinking.effort) |cfg| cfg.effort else null;
     const reasoning_budget = forcedReasoningBudget(gen, budget_tokens orelse default_budget);

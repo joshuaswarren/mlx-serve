@@ -440,6 +440,14 @@ const ChatThinking = struct { enable: bool, effort: ?ReasoningEffort };
 /// rule sets on/off and the effort rule only its level, the effort rule deciding on/off only
 /// without a thinking rule; then the arch. A forced thinking or effort rule replaces the
 /// request's switches.
+/// A launch flag decides thinking only where nothing above it did: the
+/// request's explicit signals and every generation-defaults rule still
+/// win; without them it sits between those rules and the arch default
+/// (`--default-thinking on|off`, body > gen rules > flag > arch).
+pub fn launchThinkingDefault(flag: ?bool, arch_default: bool) bool {
+    return flag orelse arch_default;
+}
+
 pub fn resolveThinking(gen: generation_settings.Profile, enable: ?bool, request: ?ReasoningEffort, arch_default: bool, default_budget: i32) ChatThinking {
     const ignore = gen.forced(.enable_thinking) or gen.forced(.reasoning_effort);
     const req_effort = if (ignore) null else request;
@@ -703,6 +711,17 @@ test "resolveThinking: forced effort outranks unforced thinking defaults" {
             gen.set(.reasoning_effort, .{ .effort = .none }, true);
             try std.testing.expect(resolveThinking(gen, false, null, arch_default, -1).enable);
     }
+}
+
+
+test "resolveThinking: --default-thinking sits between gen rules and the arch default" {
+    var gen = generation_settings.Profile{};
+    try std.testing.expect(resolveThinking(gen, null, null, launchThinkingDefault(true, false), -1).enable);
+    try std.testing.expect(!resolveThinking(gen, null, null, launchThinkingDefault(false, true), -1).enable);
+    try std.testing.expect(resolveThinking(gen, null, null, launchThinkingDefault(null, true), -1).enable);
+    try std.testing.expect(!resolveThinking(gen, false, null, launchThinkingDefault(true, true), -1).enable);
+    gen.set(.enable_thinking, .{ .boolean = false }, false);
+    try std.testing.expect(!resolveThinking(gen, null, null, launchThinkingDefault(true, true), -1).enable);
 }
 
 test "schema thinking policy defers only a resolved reasoning protocol" {

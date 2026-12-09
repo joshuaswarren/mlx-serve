@@ -179,6 +179,10 @@ pub const ServerConfig = struct {
     /// Default reasoning budget in tokens (-1 = unlimited).
     /// `--reasoning-budget N`. Per-request body fields override.
     default_reasoning_budget: i32 = -1,
+    /// Default thinking on/off for requests that send no explicit
+    /// signal. `--default-thinking on|off`. The request's own fields
+    /// and every generation-defaults rule outrank it.
+    default_thinking: ?bool = null,
     /// Default PLD enabled state. Per-request `enable_pld` JSON overrides.
     default_enable_pld: bool = false,
     /// Maximum draft tokens proposed per PLD step.
@@ -616,6 +620,9 @@ pub fn serve(
         log.info("Reasoning budget: {d} tokens\n", .{serverState().server_config.default_reasoning_budget});
     } else {
         log.info("Reasoning budget: unlimited\n", .{});
+    }
+    if (serverState().server_config.default_thinking) |t| {
+        log.info("Default thinking: {s}\n", .{if (t) "on" else "off"});
     }
     if (launchMaxTokensDefault() > 0) {
         log.info("default max_tokens for omitted requests: {d}\n", .{launchMaxTokensDefault()});
