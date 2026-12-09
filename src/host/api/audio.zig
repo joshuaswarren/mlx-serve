@@ -63,11 +63,13 @@ const DIARIZER_REPO = "mlx-community/Nemotron-3-Diarization-8bit";
 /// the clip into pieces the aligner can time as the official toolkit does; a
 /// piece in a language the aligner lacks is one segment. diarized_json labels
 /// each word with the speaker Nemotron 3 Diarization hears over the whole clip.
-pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, content_type: []const u8, lm: *LoadedModel) !void {
+pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, content_type: []const u8, lm: *LoadedModel, unregistered_model_id: ?[]const u8) !void {
     const hears = mlx_engine.facts(lm).hears;
     if (!hears) {
         log.warn("POST /v1/audio/transcriptions -> 400 (no audio tower)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "This model does not transcribe audio: target a Qwen3-ASR model (and do not run it with --no-vision, which drops its audio tower)", 400);
+        const msg = try noAudioTowerMessage(allocator, unregistered_model_id);
+        defer allocator.free(msg);
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
         return;
     }
     const form = transcription_mod.parseForm(body, content_type) catch |err| {
@@ -659,4 +661,26 @@ fn diarizeJobRun(ctx: *anyopaque) void {
     const r = plugin_http.diarize(p, job.allocator, job.pcm) orelse return;
     job.probs = r.probs;
     job.speakers = r.speakers;
+}
+
+/// The 400 a model without an audio tower answers /v1/audio/transcriptions
+/// with: when the request named an id the server never registered, the
+/// default model served it through the unknown-name fallback, so the
+/// honest message names that id, not the resident model's missing tower.
+fn noAudioTowerMessage(allocator: std.mem.Allocator, unregistered: ?[]const u8) ![]u8 {
+    const id = unregistered orelse return allocator.dupe(u8, "This model does not transcribe audio: target a Qwen3-ASR model (and do not run it with --no-vision, which drops its audio tower)");
+    return std.fmt.allocPrint(allocator, "no model '{s}' is registered on this server, so the default model answered: GET /v1/models lists the served ids, and POST /v1/models/rescan registers a pack downloaded after start", .{id});
+}
+
+test "the transcriptions refusal names the unregistered id the client sent" {
+    const msg = try noAudioTowerMessage(std.testing.allocator, "nvidia/Nemotron-30B");
+    defer std.testing.allocator.free(msg);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "'nvidia/Nemotron-30B'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "not registered") != null or std.mem.indexOf(u8, msg, "is registered") != null);
+}
+
+test "a tower-less resident model keeps the transcribe-target message" {
+    const msg = try noAudioTowerMessage(std.testing.allocator, null);
+    defer std.testing.allocator.free(msg);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "does not transcribe audio") != null);
 }

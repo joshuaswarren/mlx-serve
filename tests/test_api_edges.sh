@@ -304,6 +304,15 @@ read -r D50000 D4096 D4097 <<< "$DEPTHS"
 [[ "$D4096" =~ ^[24][0-9][0-9]$ ]] && ok "4096-deep tool schema: answered ($D4096), no crash" || bad "4096-deep tool schema" "$D4096"
 req GET /health; expect_status 200 "nesting depth: server alive"
 
+echo "=== transcriptions on a model with no audio tower ==="
+req POST /v1/audio/transcriptions '{"model":"no-such-org/no-such-model"}'
+expect_status 400 "transcriptions naming an unregistered model"
+echo "$BODY" | grep -q "no-such-org/no-such-model" && ok "the 400 names the requested id" || bad "the 400 names the requested id" "$(echo "$BODY" | head -c 200)"
+echo "$BODY" | grep -q "does not transcribe audio" && bad "the 400 blames the resident model" "$(echo "$BODY" | head -c 200)" || ok "the 400 does not blame the resident model"
+req POST /v1/audio/transcriptions '{}'
+expect_status 400 "transcriptions on the resident text model"
+echo "$BODY" | grep -q "does not transcribe audio" && ok "a named resident model keeps the transcribe-target 400" || bad "a named resident model keeps the transcribe-target 400" "$(echo "$BODY" | head -c 200)"
+
 echo "=== alive ==="
 req GET /health; expect_status 200 "server alive after every edge"
 grep -qE "\[mlx\] error|panic|Segmentation|free\(\)|double free|corrupted|Aborted" "$WORK/server.log" && bad "no MLX error / crash line in the log" || ok "no MLX error / crash line in the log"

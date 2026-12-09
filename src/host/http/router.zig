@@ -547,6 +547,7 @@ pub fn handleConnection(
         &model_id_buf,
         body_model orelse queryModel(&query_model_buf, raw_path) orelse "",
     );
+    var unregistered_model_id: ?[]const u8 = null;
     // ── LAN-discovered remote model (`<id>@<peer>`) → proxy the request to
     //    its host byte-for-byte, model field rewritten to the bare id.
     //    Any DIRECT client may initiate the hop (loopback app, the
@@ -593,8 +594,12 @@ pub fn handleConnection(
             return;
         },
         // Unknown name — fall back to the default model rather than 404, so
-        // off-the-shelf SDK clients keep working.
-        .unknown_name => requested_model_id = "",
+        // off-the-shelf SDK clients keep working. The raw id is kept so a
+        // refusal can name what the client asked for.
+        .unknown_name => {
+            unregistered_model_id = requested_model_id;
+            requested_model_id = "";
+        },
     }
     // Text-gen route aimed at a KNOWN non-text model: reject before
     // ensureLoaded, or the request cold-loads a multi-GB media model just
@@ -779,7 +784,7 @@ pub fn handleConnection(
         }
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const ct = findHeaderValue(request[0..header_end], "content-type") orelse "";
-        try handleTranscriptions(allocator, stream, request[header_end + 4 .. total_read], ct, lm);
+        try handleTranscriptions(allocator, stream, request[header_end + 4 .. total_read], ct, lm, unregistered_model_id);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/speech")) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
