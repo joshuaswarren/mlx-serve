@@ -220,7 +220,8 @@ pub fn handleAnthropicStreaming(
     // the wait for a long call's arguments shows as an open block instead of
     // silence. The arguments still ship whole, repaired, at the end.
     const tool_header_early = env.on(.MLX_SERVE_TOOL_HEADER_EARLY);
-    var tool_header_sent = false;
+    var tool_header_name: ?[]const u8 = null;
+    defer if (tool_header_name) |n| allocator.free(n);
 
     var text_buf = std.ArrayList(u8).empty;
     var stop_stream: StopStream = .{};
@@ -405,7 +406,7 @@ pub fn handleAnthropicStreaming(
                         }
                     },
                 }
-            } else if (tool_header_early and !tool_header_sent and nameDelimiterToken(token_text)) {
+            } else if (tool_header_early and tool_header_name == null and nameDelimiterToken(token_text)) {
                 // Buffered for tool detection. The one chokepoint parses the
                 // partial buffer — a call it returns exists, so its header can
                 // emit once the name reads delimiter-stable. Later calls in
@@ -428,7 +429,7 @@ pub fn handleAnthropicStreaming(
                         const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
                         defer allocator.free(tc_id);
                         try sendToolUseStart(allocator, stream, block_index, tc_id, calls[0].name);
-                        tool_header_sent = true;
+                        tool_header_name = try allocator.dupe(u8, calls[0].name);
                     }
                 }
             }
@@ -767,37 +768,13 @@ pub fn handleAnthropicStreaming(
                 try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
             }
 
-            for (tool_calls, 0..) |tc, ci| {
-                if (tool_header_sent and ci == 0) {
-                    // The header shipped mid-generation; the opened block takes
-                    // its arguments whole here, repaired like any call.
-                    try sendInputJsonDelta(allocator, stream, block_index, tc.arguments);
-                    try sendBlockStop(stream, block_index);
-                    block_index += 1;
-                    continue;
-                }
-                const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
-                defer allocator.free(tc_id);
-                try sendToolUseStart(allocator, stream, block_index, tc_id, tc.name);
-                try sendInputJsonDelta(allocator, stream, block_index, tc.arguments);
-                try sendBlockStop(stream, block_index);
-                block_index += 1;
-            }
-            if (tool_header_sent and tool_calls.len == 0) {
-                // The mid-stream parse saw a call the final parse disconfirmed
-                // — close the block it opened so the stream ends balanced.
-                try sendInputJsonDelta(allocator, stream, block_index, "{}");
-                try sendBlockStop(stream, block_index);
-                block_index += 1;
-            }
+            block_index = try emitToolCallBlocks(allocator, stream, block_index, tool_calls, tool_header_name);
             finish_reason = toolCallFinishReason(finish_reason);
         } else {
-            if (tool_header_sent) {
+            if (tool_header_name != null) {
                 // Same disconfirm, no calls at all: close the opened block
                 // with empty arguments before the text flush reuses the index.
-                try sendInputJsonDelta(allocator, stream, block_index, "{}");
-                try sendBlockStop(stream, block_index);
-                block_index += 1;
+                block_index = try emitToolCallBlocks(allocator, stream, block_index, null, tool_header_name);
                 finish_reason = toolCallFinishReason(finish_reason);
             }
             // No tool calls — flush buffered tokens, splitting thinking from
@@ -949,6 +926,52 @@ fn sendBlockStop(stream: *Conn, index: u32) !void {
     var buf: [64]u8 = undefined;
     const stop = std.fmt.bufPrint(&buf, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index}) catch unreachable;
     try sendAnthropicEvent(stream, "content_block_stop", stop);
+}
+
+/// Emits the end-of-stream tool_use blocks at `index`, returning the next
+/// free index. A non-null `header_name` means call 0's content_block_start
+/// already shipped mid-stream: a same-named call 0 fills the opened block
+/// with its arguments, a renamed one closes that block empty and emits
+/// normally, and a null list closes it as a disconfirmed call so the
+/// stream stays balanced. (The parse chokepoint returns null on zero
+/// calls, so an empty non-null list needs no arm.)
+fn emitToolCallBlocks(allocator: std.mem.Allocator, stream: *Conn, index: u32, tool_calls: ?[]chat_mod.ParsedToolCall, header_name: ?[]const u8) !u32 {
+    var bi = index;
+    if (tool_calls) |calls| {
+        for (calls, 0..) |tc, ci| {
+            if (ci == 0) {
+                if (header_name) |sent| {
+                    if (std.mem.eql(u8, tc.name, sent)) {
+                        // The header shipped mid-generation; the opened
+                        // block takes its arguments whole, repaired like
+                        // any call.
+                        try sendInputJsonDelta(allocator, stream, bi, tc.arguments);
+                        try sendBlockStop(stream, bi);
+                        bi += 1;
+                        continue;
+                    }
+                    // The final parse renamed call 0: close the opened
+                    // block empty, then emit this call normally below.
+                    try sendInputJsonDelta(allocator, stream, bi, "{}");
+                    try sendBlockStop(stream, bi);
+                    bi += 1;
+                }
+            }
+            const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
+            defer allocator.free(tc_id);
+            try sendToolUseStart(allocator, stream, bi, tc_id, tc.name);
+            try sendInputJsonDelta(allocator, stream, bi, tc.arguments);
+            try sendBlockStop(stream, bi);
+            bi += 1;
+        }
+    } else if (header_name != null) {
+        // The mid-stream parse saw a call the final parse disconfirmed —
+        // close the block it opened so the stream ends balanced.
+        try sendInputJsonDelta(allocator, stream, bi, "{}");
+        try sendBlockStop(stream, bi);
+        bi += 1;
+    }
+    return bi;
 }
 
 /// Emit a text_delta event for Anthropic streaming.
@@ -1241,4 +1264,71 @@ test "nameDelimiterToken: only delimiter-bearing tokens can complete a name" {
     try std.testing.expect(nameDelimiterToken("Write>"));
     try std.testing.expect(!nameDelimiterToken("rite"));
     try std.testing.expect(nameDelimiterToken("\""));
+}
+
+test "early tool header: arguments fill the opened block, rename and disconfirm stay balanced" {
+    const a = testing.allocator;
+    const Calls = []chat_mod.ParsedToolCall;
+
+    // Drives one case over a socketpair: emits the mid-stream header for
+    // `header`, runs the end-of-stream emit, then returns the wire bytes.
+    const run = struct {
+        fn go(alloc: std.mem.Allocator, calls: ?Calls, header: []const u8) ![]u8 {
+            var sv: [2]std.posix.fd_t = undefined;
+            try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+            defer _ = std.c.close(sv[1]);
+            var conn: Conn = undefined;
+            Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+            try sendToolUseStart(alloc, &conn, 0, "toolu_hdr", header);
+            _ = try emitToolCallBlocks(alloc, &conn, 0, calls, header);
+            _ = std.c.close(sv[0]);
+            var out: std.ArrayList(u8) = .empty;
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.recv(sv[1], &buf, buf.len, 0);
+                if (n <= 0) break;
+                try out.appendSlice(alloc, buf[0..@intCast(n)]);
+            }
+            return out.items;
+        }
+    }.go;
+
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const al = arena.allocator();
+
+    // Same name: the opened block takes the arguments whole — one start,
+    // delta, stop, all at index 0, and the header precedes the arguments.
+    {
+        var calls = [_]chat_mod.ParsedToolCall{.{ .name = "Write", .arguments = "{\"file_path\":\"/tmp/x\"}" }};
+        const w = try run(al, &calls, "Write");
+        const start = std.mem.indexOf(u8, w, "\"type\":\"content_block_start\"").?;
+        const delta = std.mem.indexOf(u8, w, "\"type\":\"input_json_delta\"").?;
+        const stop = std.mem.indexOf(u8, w, "\"type\":\"content_block_stop\"").?;
+        try testing.expect(start < delta and delta < stop);
+        try testing.expect(std.mem.indexOf(u8, w[start + 28 ..], "content_block_start") == null);
+        try testing.expect(std.mem.indexOf(u8, w, "\"name\":\"Write\"") != null);
+        try testing.expect(std.mem.indexOf(u8, w, "file_path") != null);
+    }
+
+    // Renamed call 0: the opened block closes empty at index 0, then the
+    // call emits normally at index 1.
+    {
+        var calls = [_]chat_mod.ParsedToolCall{.{ .name = "Bash", .arguments = "{\"cmd\":\"ls\"}" }};
+        const w = try run(al, &calls, "Write");
+        const empty_delta = std.mem.indexOf(u8, w, "\"partial_json\":\"{}\"").?;
+        const bash_start = std.mem.indexOf(u8, w, "\"name\":\"Bash\"").?;
+        const bash_delta = std.mem.indexOf(u8, w, "\\\"cmd\\\":\\\"ls\\\"").?;
+        try testing.expect(empty_delta < bash_start and bash_start < bash_delta);
+        try testing.expect(std.mem.indexOf(u8, w, "\"type\":\"content_block_stop\",\"index\":0") != null);
+        try testing.expect(std.mem.indexOf(u8, w, "\"type\":\"content_block_stop\",\"index\":1") != null);
+    }
+
+    // Disconfirm: no calls survive — the opened block still closes balanced.
+    {
+        const w = try run(al, null, "Write");
+        try testing.expect(std.mem.indexOf(u8, w, "\"partial_json\":\"{}\"") != null);
+        try testing.expect(std.mem.indexOf(u8, w, "\"type\":\"content_block_stop\",\"index\":0") != null);
+        try testing.expect(std.mem.indexOf(u8, w[std.mem.indexOf(u8, w, "\"type\":\"content_block_start\"").? + 28 ..], "content_block_start") == null);
+    }
 }
