@@ -43,10 +43,49 @@ pub fn decodeTokenAppend(
 
 /// Text -> ids through the model's own vocabulary: an embedded engine's GGUF
 /// vocab, else the loaded BPE tokenizer (an engine model's `tok` is an empty stub).
-/// `add_special` reaches llama.cpp only.
 pub fn encodeText(allocator: std.mem.Allocator, lm: *const LoadedModel, tok: *const Tokenizer, text: []const u8, add_special: bool) ![]u32 {
-    if (lm.engine) |e| if (e.caps().owns_tokenizer) return e.tokenize(allocator, text, add_special);
+    if (lm.engine) |e| if (e.caps().owns_tokenizer) {
+        // A GGUF pack's `tok` is a stub the engine owns; `fast_tokenizer`
+        // (rebuilt from the file's own metadata at load) encodes ~40x faster.
+        // A short-word probe decides: engine ids holding the host ids as ONE
+        // run mean `add_special` is a reusable prefix/suffix wrap; any
+        // divergence — an absent tokenizer included — keeps the engine path.
+        const fast = lm.fast_tokenizer orelse tok;
+        if (try engineSpecialWrap(allocator, e, fast, add_special)) |wrap| {
+            defer allocator.free(wrap.ids);
+            const ids = try fast.encode(allocator, text);
+            defer allocator.free(ids);
+            const out = try allocator.alloc(u32, wrap.prefix.len + ids.len + wrap.suffix.len);
+            @memcpy(out[0..wrap.prefix.len], wrap.prefix);
+            @memcpy(out[wrap.prefix.len..][0..ids.len], ids);
+            @memcpy(out[wrap.prefix.len + ids.len ..], wrap.suffix);
+            return out;
+        }
+        return e.tokenize(allocator, text, add_special);
+    };
     return tok.encode(allocator, text);
+}
+
+const SpecialWrap = struct { ids: []u32, prefix: []u32, suffix: []u32 };
+
+/// `e.tokenize(text, add_special)` can differ from `tok.encode` only at the
+/// ends: probe once, and the engine ids must hold the host ids as ONE
+/// contiguous run — what surrounds them is the engine's special wrap. `null`
+/// keeps the engine path.
+fn engineSpecialWrap(allocator: std.mem.Allocator, e: anytype, tok: *const Tokenizer, add_special: bool) !?SpecialWrap {
+    const eng = try e.tokenize(allocator, "the", add_special);
+    errdefer allocator.free(eng);
+    const zig_ids = try tok.encode(allocator, "the");
+    defer allocator.free(zig_ids);
+    return specialWrap(eng, zig_ids);
+}
+
+/// `eng` holding `zig_ids` as one contiguous run splits into the wrap's
+/// prefix and suffix; otherwise null.
+fn specialWrap(eng: []u32, zig_ids: []u32) ?SpecialWrap {
+    if (zig_ids.len == 0 or eng.len < zig_ids.len) return null;
+    const at = std.mem.indexOf(u32, eng, zig_ids) orelse return null;
+    return .{ .ids = eng, .prefix = eng[0..at], .suffix = eng[at + zig_ids.len ..] };
 }
 
 /// `encodeText`'s length for a usage count, which never fails a reply: 0 when the text does not encode.
@@ -215,4 +254,25 @@ test "detokenizeResponseJson escapes arbitrary token bytes (control-byte class)"
     const plain = try detokenizeResponseJson(allocator, "hello");
     defer allocator.free(plain);
     try testing.expectEqualStrings("{\"content\":\"hello\"}", plain);
+}
+
+
+test "specialWrap: engine ids equal host ids plus a prefix/suffix, or null" {
+    // no wrap: identical encodings pass through empty-ended
+    const plain = specialWrap(@constCast(&[_]u32{ 11, 22 }), @constCast(&[_]u32{ 11, 22 })).?;
+    try testing.expectEqual(@as(usize, 0), plain.prefix.len);
+    try testing.expectEqual(@as(usize, 0), plain.suffix.len);
+    // bos prefix + eos suffix split off both ends
+    const wrapped = specialWrap(@constCast(&[_]u32{ 1, 11, 22, 99 }), @constCast(&[_]u32{ 11, 22 })).?;
+    try testing.expectEqualSlices(u32, &.{1}, wrapped.prefix);
+    try testing.expectEqualSlices(u32, &.{99}, wrapped.suffix);
+    // empty host encoding (a stub tokenizer) never aligns
+    try testing.expect(specialWrap(@constCast(&[_]u32{1}), @constCast(&[_]u32{})) == null);
+    // engine longer but never containing the run -> engine path
+    try testing.expect(specialWrap(@constCast(&[_]u32{ 11, 5 }), @constCast(&[_]u32{ 11, 22 })) == null);
+    try testing.expect(specialWrap(@constCast(&[_]u32{ 11 }), @constCast(&[_]u32{ 11, 22 })) == null);
+    // first-match alignment: a repeated run attributes to the suffix
+    const rep = specialWrap(@constCast(&[_]u32{ 7, 7, 7 }), @constCast(&[_]u32{ 7, 7 })).?;
+    try testing.expectEqualSlices(u32, &.{}, rep.prefix);
+    try testing.expectEqualSlices(u32, &.{7}, rep.suffix);
 }

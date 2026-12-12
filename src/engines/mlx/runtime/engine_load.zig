@@ -235,6 +235,7 @@ fn install(sch: *Scheduler, params: anytype, s: *Served, drafter_path: []const u
     entry.releaseRetainedCpuState();
     entry.config = params.config;
     entry.tokenizer = params.tok;
+    entry.fast_tokenizer = params.tok_fast;
     entry.chat_config = params.chat_config;
     entry.weights = null;
     entry.transformer = null;

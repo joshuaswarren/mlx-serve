@@ -844,6 +844,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     entry.releaseRetainedCpuState();
     entry.config = params.config;
     entry.tokenizer = params.tok;
+    entry.fast_tokenizer = params.tok_fast;
     entry.chat_config = params.chat_config;
     // Per-model hot prefix cache (Plan 03 → Plan 05 move). Hybrid recurrent
     // archs are accepted iff `ssm_checkpoint_stride > 0` (Phase 1 of the

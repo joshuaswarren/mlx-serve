@@ -197,6 +197,10 @@ pub const LoadedModel = struct {
     /// moves ownership here from main.zig so the tokenizer's lifetime
     /// matches the model's residency.
     tokenizer: ?*Tokenizer,
+    /// A GGUF pack's host tokenizer rebuilt from its own metadata: `tokenizer`
+    /// stays the stub an embedded engine owns, while `encodeText` prefers this
+    /// (~40x llama.cpp's C tokenizer). Same residency lifetime as `tokenizer`.
+    fast_tokenizer: ?*Tokenizer = null,
     /// Per-model chat config — chat templates and EOS-token strings vary
     /// across model families.
     chat_config: ?*ChatConfig,
@@ -440,6 +444,11 @@ pub const LoadedModel = struct {
             tok.deinit();
             self.allocator.destroy(tok);
             self.tokenizer = null;
+        }
+        if (self.fast_tokenizer) |tok| {
+            tok.deinit();
+            self.allocator.destroy(tok);
+            self.fast_tokenizer = null;
         }
         if (self.tokenize_cache) |*tc| {
             tc.deinit();

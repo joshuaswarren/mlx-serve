@@ -2321,6 +2321,9 @@ fn runGgufServe(
     var stub_owned_by_registry = false;
     errdefer if (!stub_owned_by_registry) cpu_state_mod.freeCpuState(allocator, &stub);
     stub.config.ctx_override = settings.ctx_size orelse 0;
+    // The host tokenizer the same file carries in its metadata: `encodeText`
+    // prefers it ~40x over llama.cpp's C tokenizer, the stub stays the stub.
+    stub.tok_fast = cpu_state_mod.ggufHostTokenizer(allocator, io, gguf_path);
 
     const model_id = blk: {
         const name = dirBasename(gguf_path);
@@ -2357,6 +2360,7 @@ fn runGgufServe(
         .config = stub.config,
         .tok = stub.tok,
         .chat_config = stub.chat_config,
+        .tok_fast = stub.tok_fast,
         .model_dir = gguf_path,
         .ctx_size = ctx_size,
         .drafter_dir = "",

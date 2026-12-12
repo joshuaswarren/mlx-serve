@@ -52,6 +52,10 @@ pub const LoadParams = struct {
     tok: *Tokenizer,
     /// Heap-allocated chat config. Ownership transfers to `entry`.
     chat_config: *ChatConfig,
+    /// A GGUF's host tokenizer, ownership transfers beside `tok` (which stays
+    /// the stub for engine packs). `encodeText` prefers it ~40x over the
+    /// engine's C tokenizer. Null for non-GGUF packs.
+    tok_fast: ?*Tokenizer = null,
     /// Path to the model directory. Borrowed; outlive scheduler.
     model_dir: []const u8,
     resident_model_bytes: ?u64 = null,

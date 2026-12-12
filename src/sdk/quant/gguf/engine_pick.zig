@@ -242,6 +242,7 @@ pub const Value = union(enum) {
     u32_v: u32,
     u64_v: u64,
     str_array: []const []const u8,
+    i32_array: []const i32,
 };
 
 pub const KV = struct { key: []const u8, value: Value };
@@ -298,6 +299,12 @@ pub fn buildHeaderWithTensors(allocator: std.mem.Allocator, kvs: []const KV, ten
                 try appendU32(&buf, allocator, TY_STRING);
                 try appendU64(&buf, allocator, arr.len);
                 for (arr) |s| try appendStr(&buf, allocator, s);
+            },
+            .i32_array => |arr| {
+                try appendU32(&buf, allocator, TY_ARRAY);
+                try appendU32(&buf, allocator, TY_I32);
+                try appendU64(&buf, allocator, arr.len);
+                for (arr) |v| try appendU32(&buf, allocator, @bitCast(v));
             },
         }
     }

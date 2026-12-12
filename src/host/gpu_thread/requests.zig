@@ -40,6 +40,9 @@ pub const LoadRequest = struct {
     config: *ModelConfig,
     tok: *Tokenizer,
     chat_config: *ChatConfig,
+    /// A GGUF's host tokenizer (the stub stays `tok`): `encodeText` prefers
+    /// it ~40x over the engine's C tokenizer. Null for non-GGUF packs.
+    tok_fast: ?*Tokenizer = null,
 
     /// Borrowed paths. Conn thread keeps the buffers alive until `done`.
     model_dir: []const u8,

@@ -7,6 +7,9 @@ const model_mod = @import("../../sdk/config/model.zig");
 const chat_mod = @import("../chat/chat.zig");
 const model_discovery = @import("discovery.zig");
 const gguf_meta = @import("../../sdk/quant/gguf/engine_pick.zig");
+const gguf_core = @import("../../sdk/quant/gguf/gguf.zig");
+const gguf_doc = @import("../../sdk/quant/gguf/meta.zig");
+const tokenizer_load = @import("../../sdk/tokenizer/load.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
 const log = @import("../../sdk/util/log.zig");
 const ModelConfig = model_mod.ModelConfig;
@@ -27,6 +30,11 @@ pub const CpuState = struct {
     /// Non-null when the model is a GGUF served by an embedded engine
     /// (issue #59: discovered/pulled GGUF dirs cold-load on demand).
     gguf: ?GgufRoute = null,
+    /// A GGUF's host tokenizer, rebuilt from the file's own metadata: the
+    /// stub in `tok` stays untouched, while `encodeText` prefers this —
+    /// ~40x llama.cpp's C tokenizer. Null when the metadata doesn't carry
+    /// one the SDK reads.
+    tok_fast: ?*Tokenizer = null,
 };
 
 /// Phase D: parse config.json, tokenizer, and chat config from `model_dir`
@@ -100,6 +108,10 @@ pub fn freeCpuState(allocator: std.mem.Allocator, s: *CpuState) void {
     allocator.destroy(s.config);
     s.tok.deinit();
     allocator.destroy(s.tok);
+    if (s.tok_fast) |t| {
+        t.deinit();
+        allocator.destroy(t);
+    }
     s.chat_config.deinit();
     allocator.destroy(s.chat_config);
 }
@@ -115,7 +127,22 @@ fn preloadGgufCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []co
     const engine = forced orelse .llama;
     var state = try buildGgufStubCpuState(allocator, engine, ctx_size);
     state.gguf = .{ .path = gguf_path, .engine = engine };
+    state.tok_fast = ggufHostTokenizer(allocator, io, gguf_path);
     return state;
+}
+
+/// The host tokenizer a GGUF's `tokenizer.ggml.*` metadata rebuilds — the
+/// same document `claim.zig`'s `.tokenizer` sidecar synthesizes. Any failure
+/// (no vocab keys, a kind the SDK doesn't read) keeps the engine path: null.
+pub fn ggufHostTokenizer(allocator: std.mem.Allocator, io: std.Io, gguf_path: []const u8) ?*Tokenizer {
+    var f = gguf_core.File.open(allocator, gguf_path) catch return null;
+    defer f.deinit();
+    const json = gguf_doc.tokenizerJson(allocator, &f) catch return null;
+    defer allocator.free(json);
+    const tok = tokenizer_load.parseTokenizerContent(io, allocator, json) catch return null;
+    const owned = allocator.create(Tokenizer) catch return null;
+    owned.* = tok;
+    return owned;
 }
 
 /// Stub CPU state for a GGUF: the engine owns the real tokenizer and template (llama.cpp's is adopted at load), so
@@ -174,4 +201,55 @@ test "buildGgufStubCpuState: the stub names its model_type and carries the conte
     try std.testing.expectEqual(@as(u32, 0), s.config.max_position_embeddings);
     try std.testing.expect(s.gguf == null); // the route is attached by preloadGgufCpuState
     try std.testing.expectEqual(@as(usize, 0), s.chat_config.chat_template.len);
+}
+
+
+test "preloadGgufCpuState: the host tokenizer comes from the GGUF's own metadata; the stub stays the stub" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
+
+    // A minimal GGUF with a complete `tokenizer.ggml.*` set: two CONTROL
+    // specials (ids 0-1) over a byte-level-BPE vocab in Inkling's shape
+    // (`ignore_merges`: a pretokenized word looks itself up whole).
+    const tokens = [_][]const u8{ "<s>", "</s>", "t", "he", "the", "x" };
+    const types = [_]i32{ 3, 3, 1, 1, 1, 1 };
+    const bytes = try engine_pick.buildHeader(a, &.{
+        .{ .key = "general.architecture", .value = .{ .str = "inkling2_loop" } },
+        .{ .key = "inkling2_loop.context_length", .value = .{ .u32_v = 4096 } },
+        .{ .key = "tokenizer.ggml.model", .value = .{ .str = "gpt2" } },
+        .{ .key = "tokenizer.ggml.pre", .value = .{ .str = "inkling2" } },
+        .{ .key = "tokenizer.ggml.tokens", .value = .{ .str_array = &tokens } },
+        .{ .key = "tokenizer.ggml.merges", .value = .{ .str_array = &[_][]const u8{"t he"} } },
+        .{ .key = "tokenizer.ggml.token_type", .value = .{ .i32_array = &types } },
+        .{ .key = "tokenizer.ggml.bos_token_id", .value = .{ .u32_v = 0 } },
+        .{ .key = "tokenizer.ggml.eos_token_id", .value = .{ .u32_v = 1 } },
+    });
+    defer a.free(bytes);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/m.gguf", .data = bytes });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const dir = try std.fmt.allocPrint(a, "{s}/pack", .{path_buf[0..root_len]});
+    defer a.free(dir);
+
+    var s = try preloadGgufCpuState(a, io, dir, 0, null);
+    defer {
+        a.free(s.gguf.?.path);
+        freeCpuState(a, &s);
+    }
+    try std.testing.expect(s.gguf != null);
+
+    // `tok` stays the stub — every reader that predates the fast path keeps
+    // its semantics.
+    try std.testing.expectEqual(@as(usize, 0), s.tok.vocab.count());
+    // `tok_fast` is the real vocabulary, rebuilt from the file's metadata.
+    const fast = s.tok_fast orelse return error.MissingHostTokenizer;
+    const ids = try fast.encode(a, "the");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{4}, ids);
+    // The specials came over as added_tokens, marked in special_tokens.
+    try std.testing.expectEqual(@as(u32, 0), fast.special_tokens.get("<s>").?);
 }

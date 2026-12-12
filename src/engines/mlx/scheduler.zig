@@ -999,6 +999,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         .config = owned.config,
         .tok = owned.tok,
         .chat_config = owned.chat_config,
+        .tok_fast = owned.tok_fast,
         .model_dir = entry.path,
         .resident_model_bytes = resident_model_bytes,
         // `--no-drafter` / `--drafter` / `--draft-block-size` reach cold
