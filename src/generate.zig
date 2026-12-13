@@ -5344,7 +5344,7 @@ pub const Generator = struct {
         self.dflash_accepted_tokens += accepted;
         self.next_token_id = next_pending;
         self.advanceStep(@intCast(n_commit));
-        if (self.dflash_chooser) |*ch| ch.observe(m, accepted, MTP_EV_EMA_BETA);
+        if (self.dflash_chooser) |*ch| ch.observe(m, accepted, MTP_EV_EMA_BETA, accepted == m);
         // The calibrated sticky gate stays as the bootstrap that gets serial
         // MEASURED (the chooser picks serial only from a measured w0 cell).
         self.checkDflashRuntimeGate();

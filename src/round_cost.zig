@@ -616,8 +616,15 @@ pub const SWITCH_MARGIN: f32 = 0.05;
 pub const WidthChooser = struct {
     pub const PRIOR: f32 = 0.8;
     /// Conditional per-position acceptance EMA, a[i] = P(draft i lands |
-    /// drafts 0..i-1 landed).
+    /// drafts 0..i-1 landed) after a REJECTED block.
     accept: [MAX_WIDTH]f32 = @splat(PRIOR),
+    /// The same chain after a block accepted IN FULL: a full block leaves
+    /// the drafter's context cleaner, so its next-draft prior differs (the
+    /// oMLX 0.8.6 depth controller's split; greedy outputs are unaffected
+    /// either way — the chain only sizes the verify width).
+    accept_full: [MAX_WIDTH]f32 = @splat(PRIOR),
+    /// The last round's outcome: the chain the next sizing reads.
+    last_full: ?bool = null,
     /// Standing width (drafts); the sidecar's default until data says else.
     current: u32,
     max_width: u32,
@@ -634,18 +641,21 @@ pub const WidthChooser = struct {
         return .{ .current = @min(@max(default_width, 1), mx), .max_width = mx };
     }
 
-    pub fn observe(self: *WidthChooser, drafted: u32, accepted: u32, beta: f32) void {
+    pub fn observe(self: *WidthChooser, drafted: u32, accepted: u32, beta: f32, full: bool) void {
+        const arr = if (full) &self.accept_full else &self.accept;
         var i: usize = 0;
-        while (i < accepted and i < self.accept.len) : (i += 1) self.accept[i] += beta * (1.0 - self.accept[i]);
-        if (accepted < drafted and accepted < self.accept.len) self.accept[accepted] += beta * (0.0 - self.accept[accepted]);
+        while (i < accepted and i < arr.len) : (i += 1) arr[i] += beta * (1.0 - arr[i]);
+        if (accepted < drafted and accepted < arr.len) arr[accepted] += beta * (0.0 - arr[accepted]);
+        self.last_full = full;
     }
 
     pub fn expectedTokens(self: *const WidthChooser, w: u32) f32 {
+        const arr = if (self.last_full orelse false) &self.accept_full else &self.accept;
         var chain: f32 = 1.0;
         var tok: f32 = 1.0;
         var k: u32 = 0;
-        while (k < w and k < self.accept.len) : (k += 1) {
-            chain *= self.accept[k];
+        while (k < w and k < arr.len) : (k += 1) {
+            chain *= arr[k];
             tok += chain;
         }
         return tok;
@@ -1294,7 +1304,7 @@ fn simChooser(p: f32, serial_ms: f32, per_pos_ms: f32, cliff: u32, cliff_ms: f32
         var ms = serial_ms + per_pos_ms * @as(f32, @floatFromInt(w));
         if (w > cliff) ms += cliff_ms * @as(f32, @floatFromInt(w - cliff));
         const acc: u32 = @intFromFloat(@floor(tok - 1.0));
-        c.observe(w, acc, 0.15);
+        c.observe(w, acc, 0.15, acc >= w);
         _ = t.observe(w, 1000, ms, tok, true, if (prev) |pw| pw != w else true);
         c.note(w);
         prev = w;
@@ -1708,4 +1718,32 @@ test "round_cost: persist write is a no-op when a diagnostic that adds barriers 
     try testing.expect(persistDiagArmedFrom(&.{ "0", "0", "0" }) == false);
     try testing.expect(persistDiagArmedFrom(&.{ null, "1", null }));
     try testing.expect(persistDiagArmedFrom(&.{ null, null, "5" }));
+}
+
+test "WidthChooser: the acceptance chain splits by the last round's outcome (full vs reject)" {
+    // The oMLX 0.8.6 depth controller's insight: a block accepted IN FULL
+    // leaves the drafter's context cleaner than a rejected one, so the
+    // per-position prior differs by outcome. Cold start: both chains sit at
+    // PRIOR, so the sizing reads exactly what the un-split chooser read.
+    var c = WidthChooser.init(4, 8);
+    try testing.expectApproxEqAbs(@as(f32, 1.0 + 0.8 + 0.64 + 0.512 + 0.4096), c.expectedTokens(4), 1e-5);
+    // A full round lifts the full chain; a reject pulls the reject chain
+    // down at the rejection position only; the read matches the last outcome.
+    c.observe(4, 4, 0.5, true);
+    const full = c.expectedTokens(4);
+    c.observe(4, 2, 0.5, false);
+    const rejected = c.expectedTokens(4);
+    try testing.expect(full > 1.96);
+    try testing.expect(rejected < full);
+    // Same single reject on a fresh chooser reproduces the reject chain.
+    var d = WidthChooser.init(4, 8);
+    d.observe(4, 2, 0.5, false);
+    try testing.expectEqual(rejected, d.expectedTokens(4));
+    // The reject path keeps the old uniform-EMA numbers bit-for-bit, so
+    // every expectation the un-split chooser ever recorded still holds.
+    var e = WidthChooser.init(4, 8);
+    e.observe(4, 2, 0.15, false);
+    try testing.expectApproxEqAbs(@as(f32, 0.8 + 0.15 * 0.2), e.accept[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.8 - 0.15 * 0.8), e.accept[2], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.8), e.accept[3], 1e-6);
 }
