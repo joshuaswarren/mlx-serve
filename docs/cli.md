@@ -92,3 +92,33 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--no-tool-autocorrect` | off | Turn off schema-driven repair of model-emitted tool arguments |
 | `--log-level` | `info` | Log level (error, warn, info, debug) |
 | `--log-file PATH` | `~/.mlx-serve/logs/` | Where the server log goes |
+
+### Model residency and eviction policy
+
+Model residency is governed by three knobs that act at two points:
+
+**At load admission** (`planEvictionsLocked`): before a model becomes
+resident, LRU victims are picked (oldest `last_used_ms` first) until both
+caps hold — `--max-resident-models` (count) and `--max-resident-mem`
+(summed bytes, including every in-flight load's reservation). If the caps
+cannot be met, the load refuses with a named `503 InsufficientMemory`
+instead of a generic 500. Victims are marked `.evicting` (never re-picked),
+rolled back cleanly if the plan fails, and drained by the load request
+itself.
+
+**On a timer** (`--idle-evict-secs`, the `idleEvictLoop`): a sweep unloads
+ONE model per tick — the LRU-oldest entry whose `last_used_ms` is older
+than the window — through the same `unloadModelIfIdle` path
+`POST /v1/unload-model` uses. The next sweep takes the next idle model.
+
+Policy invariants (pinned by tests):
+
+- `/props` never stamps `last_used_ms` (`isStatusRoute`), so a client
+  polling faster than the idle window cannot pin every model.
+- `/api/ps` reads real residency; an entry may report `unloaded` while its
+  replacement's CPU state is still settling — trust the bytes, not the
+  state field.
+- `tests/test_idle_evict.sh` pins the end-to-end cycle (evict → concurrent
+  retained-state readers → reload) and the RSS-growth ceiling across
+  cycles; the registry unit tests pin `pickIdleEvictable` (past-window
+  only, LRU order) and the admission plan's rollback.
