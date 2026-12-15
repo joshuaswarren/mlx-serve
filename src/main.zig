@@ -854,7 +854,7 @@ pub fn main(init: std.process.Init) !void {
     // Plan 05 Phase D: multi-model caps. Defaults aim for "comfortable on
     // 32–64 GB systems running Gemma 4 E4B-class models". Override via the
     // CLI flags below; the Swift app exposes them under Advanced settings.
-    var max_resident_models: u32 = 3;
+    var max_resident_models: u32 = model_registry_mod.DEFAULT_MAX_RESIDENT_MODELS;
     var max_resident_mem: u64 = 0; // 0 = auto (the GPU working-set limit)
     var max_resident_mem_explicit: bool = false;
     var idle_evict_secs: ?u32 = null;
@@ -1363,7 +1363,7 @@ pub fn main(init: std.process.Init) !void {
             // Plan 05 Phase D: cap on .ready entries in the registry.
             // ensureLoaded evicts LRU before loading when this would be exceeded.
             i += 1;
-            max_resident_models = std.fmt.parseInt(u32, args[i], 10) catch 3;
+            max_resident_models = std.fmt.parseInt(u32, args[i], 10) catch model_registry_mod.DEFAULT_MAX_RESIDENT_MODELS;
             if (max_resident_models == 0) max_resident_models = 1;
         } else if (std.mem.eql(u8, args[i], "--max-resident-mem") and i + 1 < args.len) {
             // Plan 05 Phase D: cap on summed resident bytes. Accepts the

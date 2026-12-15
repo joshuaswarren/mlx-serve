@@ -1,20 +1,33 @@
-//! Plan 05 — multi-model registry. Owns the discovery list and a set of
-//! `LoadedModel` entries (loaded + unloaded). Provides refcounted access via
+//! Multi-model registry. Owns the discovery list and a set of `LoadedModel`
+//! entries (loaded + unloaded). Provides refcounted access via
 //! `ensureLoaded`/`release` so the per-request handler in `server.zig` can
 //! route to the right model without globals, and so the inference thread
 //! can swap which model's weights are "current" between scheduler ticks.
 //!
-//! Phase A scope: skeleton — types, bookkeeping (refcount, LRU clock,
-//! summed-bytes accounting), snapshot for `/v1/models`. `ensureLoaded`
-//! accepts already-`.ready` entries and waits on `.loading` ones; the
-//! cold-load posting path that promotes `.unloaded` → `.loading` → `.ready`
-//! lives in Phase D where the scheduler hook lands. Test helpers exercise
-//! the bookkeeping without touching mlx.
+//! The resident-set ("warm cache") eviction policy this file enforces —
+//! the long form is docs/reference.md "Resident models & eviction":
+//!   * Caps: `max_resident_models` slot-taking entries (`.ready` +
+//!     `.evicting` + other in-flight `.loading`; transcription companions
+//!     take no slot but bill bytes) and `max_resident_mem` summed bytes
+//!     (explicit value, else the Metal working-set limit; 0 = off).
+//!   * A cold load plans victims BEFORE it commits (`planEvictionsLocked`):
+//!     `.ready`, refcount 0, LRU by `last_used_ns`, never the loading
+//!     entry, never a `--dist` pair (`holds_pair`) — all-or-nothing,
+//!     rolled back when no pick satisfies both caps.
+//!   * A load short of RAM room unloads idle `.ready` entries oldest-first
+//!     until it fits (`planRamEvictionsLocked`; GGUF-mmap engines skipped,
+//!     `holds_pair` skipped, 16-candidate cap, none if unreachable).
+//!   * `--idle-evict-secs` sweeps one `.ready` entry idle past the window
+//!     per tick (`pickIdleEvictable`, `idleEvictable` re-asked at commit).
+//!   * Recency: `release` stamps `last_used_ns`/`last_used_ms`;
+//!     `releaseStatus` stamps neither — a `/props` poll is not use.
+//!   * Every path converges on mark `.evicting` → drain refcount →
+//!     `unloadResident` on the inference thread → `.unloaded` stub.
 //!
 //! Threading model: connection threads call `ensureLoaded`/`release`. The
-//! inference thread (Phase D) sees `.loading` work items via the same
-//! `vision_queue`/`embed_queue`-shaped channel; cold-load completion
-//! broadcasts on `state_cond` so blocked callers wake.
+//! inference thread sees `.loading` work items via the load-request
+//! channel; cold-load completion broadcasts on `state_cond` so blocked
+//! callers wake.
 
 const std = @import("std");
 const crt = @import("../../sdk/util/crt.zig");
@@ -45,6 +58,10 @@ pub inline fn generations() *Generations {
 
 /// How long after an unload its memory may still be reaching the OS.
 pub const UNLOAD_SETTLE_MS: i64 = 10_000;
+
+/// The default `--max-resident-models`: how many slot-taking models stay
+/// loaded at once before the load gate evicts LRU.
+pub const DEFAULT_MAX_RESIDENT_MODELS: u32 = 3;
 
 /// The last unload: when (monotonic ms) and how many resident bytes it freed. Inference thread only.
 pub const UnloadMark = struct {
@@ -1350,6 +1367,13 @@ pub const ModelRegistry = struct {
         try std.testing.expect(190 * gib <= residentMemCap(false, 0, 223 * gib));
         try std.testing.expectEqual(@as(u64, 100 * gib), residentMemCap(true, 100 * gib, 223 * gib));
         try std.testing.expectEqual(@as(u64, 0), residentMemCap(true, 0, 223 * gib));
+    }
+
+    test "the documented resident-model cap default is 3" {
+        // docs/reference.md "Resident models & eviction" and docs/cli.md quote
+        // this number; a change here must change them (and the Swift
+        // ServerOptions.maxResidentModels twin).
+        try std.testing.expectEqual(@as(u32, 3), DEFAULT_MAX_RESIDENT_MODELS);
     }
 
     /// Map a stored load-failure name back to the typed error `ensureLoaded`
