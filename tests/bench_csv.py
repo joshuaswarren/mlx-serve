@@ -145,6 +145,11 @@ def main() -> None:
             continue
         rows.extend(got)
 
+    for line in skipped:
+        print(f"  skipped {line}", file=sys.stderr)
+    if not rows:
+        sys.exit("No benchmark rows to write")
+
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w") as f:
         if args.note:
@@ -162,8 +167,6 @@ def main() -> None:
         f.write("\n".join(rows) + "\n")
 
     print(f"Wrote {args.out} ({len(rows)} rows from {len(reports) - len(skipped)} reports)")
-    for line in skipped:
-        print(f"  skipped {line}", file=sys.stderr)
 
 
 if __name__ == "__main__":
