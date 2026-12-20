@@ -95,6 +95,13 @@ var mu: os_mutex.Mutex = .{};
 /// Engagement telemetry: the first engagements log so a silent fallback is visible in tests.
 pub var forwards_screened: std.atomic.Value(u64) = .init(0);
 pub var rows_surviving: std.atomic.Value(u64) = .init(0);
+var declines: std.atomic.Value(u64) = .init(0);
+
+/// A decline logs why for its first few occurrences: a screen that never engages is a silent regression.
+fn decline(comptime why: []const u8) ?Array {
+    if (declines.fetchAdd(1, .monotonic) <= 3) log.info("[head-screen] declined: " ++ why ++ "\n", .{});
+    return null;
+}
 
 /// A head this screen can serve: affine-quantized or dense, unadapted, wide enough to pay for two passes.
 fn serves(l: *const Linear) bool {
@@ -443,13 +450,13 @@ pub fn forward(g: *Graph, l: *const Linear, lane: row_exact.Lane, x: Array, boun
     const vocab = scr.vocab;
     const hidden = scr.hidden;
     const shx = mlx.getShape(x);
-    if (shx.len != 3 or shx[0] != 1 or shx[1] != 1 or shx[2] != hidden) return null;
+    if (shx.len != 3 or shx[0] != 1 or shx[1] != 1 or shx[2] != hidden) return decline("x shape");
 
     // x norms on host: exact f64 from one small pull, with the non-finite check free.
     const xf = try g.astype(x, .float32);
     try mlx.check(mlx.mlx_array_eval(xf));
     const xd = mlx.mlx_array_data_float32(xf) orelse return error.NoData;
-    for (xd[0..hidden]) |v| if (!std.math.isFinite(v)) return null;
+    for (xd[0..hidden]) |v| if (!std.math.isFinite(v)) return decline("x not finite");
     const xn = l2Up(xd[0..hidden]);
 
     // Stage 1: proxy scores over every row, plus the certified margin.
@@ -466,7 +473,7 @@ pub fn forward(g: *Graph, l: *const Linear, lane: row_exact.Lane, x: Array, boun
     const seed_dots = try exactDots(g, l, lane, x, seeds);
     try mlx.check(mlx.mlx_array_eval(seed_dots));
     const sd = mlx.mlx_array_data_float32(seed_dots) orelse return error.NoData;
-    for (sd[0..M]) |v| if (!std.math.isFinite(v)) return null;
+    for (sd[0..M]) |v| if (!std.math.isFinite(v)) return decline("seed dots not finite");
     const tau = kthLargest(sd[0..M], @min(@as(usize, bound), M));
     // ub is computed in f32 on device; widen the prune edge by the bound's rounding slack so no
     // certified-keeper row falls below it.
@@ -494,7 +501,9 @@ pub fn forward(g: *Graph, l: *const Linear, lane: row_exact.Lane, x: Array, boun
     try mlx.check(mlx.mlx_array_item_int32(&n_surv, cnt));
     var n_fin: i32 = 0;
     try mlx.check(mlx.mlx_array_item_int32(&n_fin, fsum));
-    if (n_fin != @as(i32, @intCast(vocab)) or n_surv <= 0 or n_surv > @as(i32, @intCast(vocab * 3 / 4))) return null;
+    if (n_fin != @as(i32, @intCast(vocab))) return decline("ub not finite");
+    if (n_surv <= 0) return decline("no survivors");
+    if (n_surv > @as(i32, @intCast(vocab * 3 / 4))) return decline("bound too loose");
     const P: usize = @max(@as(usize, @intCast(n_surv)), EXACT_ROWS_MIN);
 
     // Survivors: the P largest-ub rows (P >= survivors covers the mask), exact dots, scattered into -inf.
