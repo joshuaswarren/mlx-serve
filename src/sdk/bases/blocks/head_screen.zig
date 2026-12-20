@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const env = @import("../../../env.zig");
+const os_mutex = @import("../../util/os_mutex.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
@@ -89,7 +90,7 @@ const Built = struct {
 
 const Key = struct { w: usize, s: usize, b: usize };
 var screens: std.AutoHashMapUnmanaged(Key, *Built) = .{};
-var mu: std.Thread.Mutex = .{};
+var mu: os_mutex.Mutex = .{};
 
 /// Engagement telemetry: the first engagements log so a silent fallback is visible in tests.
 pub var forwards_screened: std.atomic.Value(u64) = .init(0);
