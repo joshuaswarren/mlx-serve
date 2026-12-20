@@ -329,7 +329,7 @@ fn calibrate(b: *Built, l: *const Linear, s: mlx.mlx_stream) !void {
     var ev = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ev);
     try mlx.check(mlx.mlx_argpartition_axis(&ev, pdot, @intCast(@as(i64, @intCast(b.vocab)) - SEED_MIN), 2, s));
-    const ids = mlx.mlx_array_new();
+    var ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids);
     {
         const lo = [_]c_int{ 0, 0, @intCast(b.vocab - SEED_MIN) };
