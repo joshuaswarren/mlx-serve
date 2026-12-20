@@ -112,6 +112,9 @@ pub const Row = struct {
     chunk: []const i32,
     tail: []const i32,
     cp_pos: ?usize,
+    /// The resumed forwards consume `span.all` (the pre-mixer stream at every row) only for the
+    /// slot's MTP history window; without one the joint's last layer may trim to the last rows.
+    wants_hidden_all: bool = false,
     spans: [2]Span = .{ .{}, .{} },
     n_spans: usize = 0,
     next: usize = 0,
@@ -125,7 +128,10 @@ pub const Row = struct {
         row.next += 1;
         if (row.next == row.n_spans) ctx.prefilled = null;
         if (ctx.capture_hidden) |t| _ = mlx.mlx_array_set(t, span.last);
-        if (ctx.capture_hidden_all) |t| _ = mlx.mlx_array_set(t, span.all);
+        if (ctx.capture_hidden_all) |t| {
+            if (span.all.ctx == null) return error.PrefilledSpanMismatch;
+            _ = mlx.mlx_array_set(t, span.all);
+        }
         var out = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&out, span.logits));
         return out;
@@ -171,12 +177,13 @@ pub const Group = struct {
     }
 
     /// A prefill whose chunk loop is one chunk (`chunk`, may be empty) and its tail: the remaining slots prefill now,
-    /// then `ctx.prefilled` holds this row's forwards (unless it ended up alone).
-    pub fn arrive(g: *Group, xfm: *Transformer, allocator: std.mem.Allocator, ctx: *ForwardCtx, chunk: []const i32, tail: []const i32, cp_pos: ?usize) !void {
+    /// then `ctx.prefilled` holds this row's forwards (unless it ended up alone). `wants_hidden_all` is whether this
+    /// row's own forwards will read the joint's full hidden stream (its MTP history window).
+    pub fn arrive(g: *Group, xfm: *Transformer, allocator: std.mem.Allocator, ctx: *ForwardCtx, chunk: []const i32, tail: []const i32, cp_pos: ?usize, wants_hidden_all: bool) !void {
         if (g.done or g.n == MAX_BATCH_ROWS) return;
         g.xfm = xfm;
         const row = &g.rows[g.n];
-        row.* = .{ .ctx = ctx, .allocator = allocator, .chunk = chunk, .tail = tail, .cp_pos = cp_pos };
+        row.* = .{ .ctx = ctx, .allocator = allocator, .chunk = chunk, .tail = tail, .cp_pos = cp_pos, .wants_hidden_all = wants_hidden_all };
         g.n += 1;
         g.rest(g.rest_ctx);
         if (!g.done) g.flush();
@@ -261,7 +268,7 @@ pub const Group = struct {
             ctxs[m] = row.ctx;
             spans[m] = span;
             row.ctx.capture_hidden = &span.last;
-            row.ctx.capture_hidden_all = &span.all;
+            row.ctx.capture_hidden_all = if (row.wants_hidden_all) &span.all else null;
             m += 1;
             total += ids.len;
         }

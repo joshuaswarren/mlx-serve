@@ -83,6 +83,9 @@ pub const Trunk = struct {
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
     fwd_gen: u64 = 0,
+    /// Test meter: last-layer prefill tail trims run (Workbook #187: K/V + QSA history full-width,
+    /// Q/gate/attention/o_proj/FFN and the head on the last row alone).
+    tail_trims: u64 = 0,
     /// Test meter: how many times `qsaScoreBank` built or extended its transposed operand.
     qsa_score_bank_builds: usize = 0,
     /// Pipeline rank 0: the worker holding the later layers.
@@ -161,6 +164,7 @@ pub const Trunk = struct {
 
     // attention.zig
     pub const qwen4AttnProjected = @import("attention.zig").qwen4AttnProjected;
+    pub const qwen4AttnTail = @import("attention.zig").qwen4AttnTail;
     pub const qwen4AttnWith = @import("attention.zig").qwen4AttnWith;
     // forward.zig
     pub const forwardQwen4Stream = @import("forward.zig").forwardQwen4Stream;
@@ -287,6 +291,7 @@ pub const Trunk = struct {
     // trunk/attn.zig
     pub const gatedFullAttnWith = @import("trunk/attn.zig").gatedFullAttnWith;
     pub const gatedFullAttnProjected = @import("trunk/attn.zig").gatedFullAttnProjected;
+    pub const gatedFullAttnTail = @import("trunk/attn.zig").gatedFullAttnTail;
     pub const gatedAttnTail = @import("trunk/attn.zig").gatedAttnTail;
     pub const qkAngleRowsFor = @import("trunk/attn.zig").qkAngleRowsFor;
     pub const batchedQkAngleRowsFor = @import("trunk/attn.zig").batchedQkAngleRowsFor;

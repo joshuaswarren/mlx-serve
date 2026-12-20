@@ -25,6 +25,8 @@ const prefillEvalCadenceApplies = @import("../../engines/mlx/eval_cadence.zig").
 const prefillEvalCadenceFor = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceFor;
 const MoeLayerWeights = @import("../../engines/mlx/layer_weights.zig").MoeLayerWeights;
 const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
+const SpecTree = @import("../../engines/mlx/forward_ctx.zig").SpecTree;
+const HeadPlace = @import("mtp.zig").HeadPlace;
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const testing = @import("../../engines/mlx/kv/cache.zig").testing;
@@ -407,6 +409,17 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         _ = mlx.mlx_array_free(p);
     };
     const n_layers = layerCap(cfg.num_hidden_layers);
+    // Workbook #187: every row's last layer may narrow its Q side, gate, attention, o_proj and
+    // FFN to the row's last token — K/V, RoPE, the cache append and the QSA key history run
+    // full-width inside `qwen4AttnTail` — when no row wants the stream at every position
+    // (`capture_hidden_all` stays unset on rows without an MTP history window) and each row's
+    // ctx passes the same gate the serial path uses. `h_rows` tracks the stream's row count
+    // once the last layer narrows it to n.
+    var trim_tail = ml[n_layers - 1].attn == .full and
+        self.dist_peer == null and self.tp == null and !self.config.dflash_bound and
+        !self.glp_on and self.w8a8.mode == .off and !qwen4Standin().attn;
+    for (ctxs) |ctx| trim_tail = trim_tail and tailTrimsCtx(ctx);
+    var h_rows = total;
     for (0..n_layers) |layer_idx| {
         const lw = &ml[layer_idx];
         if (lw.ple) |*pw| {
@@ -467,6 +480,21 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             },
             .full => |fa| blk: {
                 const layer_u32: u32 = @intCast(layer_idx);
+                if (trim_tail and layer_idx + 1 == n_layers) {
+                    // The tail arm per row: indexer + K/V at the row's full width, Q/gate/
+                    // attention/o_proj on its last token — `parts[i]` is [1, 1, hidden].
+                    for (0..n) |i| {
+                        self.fwd_gen = gens[i];
+                        const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
+                        defer _ = mlx.mlx_array_free(x);
+                        parts[i] = try self.qwen4AttnTail(ctxs[i], x, &fa, &ctxs[i].ssm_entries.?[layer_idx], layer_u32, @intCast(offsets[i]), 0, 1, seqs[i], true);
+                        made += 1;
+                    }
+                    const last_cat = try concatTokens(self.s, parts[0..n]);
+                    for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+                    made = 0;
+                    break :blk last_cat;
+                }
                 if (batch_proj) {
                     var attn_in: AttnVerifyInputs = .{};
                     defer attn_in.deinit();
@@ -505,17 +533,42 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             },
         };
         defer _ = mlx.mlx_array_free(attn_out);
-        try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending);
+        const trimmed_last = trim_tail and layer_idx + 1 == n_layers and lw.attn == .full;
+        if (trimmed_last) {
+            // The stream narrows to each row's last token: gather stream and inject rows
+            // there, then a [1, n] write carries the trimmed attention output.
+            var last_rows: [MAX_BATCH_ROWS]i32 = undefined;
+            for (0..n) |i| last_rows[i] = @intCast(starts[i] + seqs[i] - 1);
+            const idx = mlx.mlx_array_new_data(@ptrCast(&last_rows), &[_]c_int{@intCast(n)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(idx);
+            var h_last = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(h_last);
+            try mlx.check(mlx.mlx_take_axis(&h_last, h, idx, 1, self.s));
+            var inj_last = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(inj_last);
+            try mlx.check(mlx.mlx_take_axis(&inj_last, pre.inj, idx, 1, self.s));
+            _ = mlx.mlx_array_free(h);
+            h = h_last;
+            h_last = .{ .ctx = null };
+            h_rows = @intCast(n);
+            try self.hcWriteOrDefer(&h, attn_out, inj_last, 1, h_rows, lw.hc_mlp.?.inject_flat, &pending);
+        } else {
+            try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending);
+        }
 
-        var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total, &pending);
+        var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, h_rows, &pending);
         defer pre2.deinit();
         const mlp_out = switch (lw.mlp) {
             .moe => |*mw| if (self.tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw) else try self.moeMLP(pre2.mixed, mw),
             .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
         };
         defer _ = mlx.mlx_array_free(mlp_out);
-        try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
-        try glp.steer(self, layer_idx, &h, 1, total, &pending);
+        try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, h_rows, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
+        if (trimmed_last) {
+            self.tail_trims += 1;
+        } else {
+            try glp.steer(self, layer_idx, &h, 1, total, &pending);
+        }
         if (prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
             // One sync for every row: `evalCadencePoint`'s reason to name each conv_state holds per row.
             const vec = mlx.mlx_vector_array_new();
@@ -528,14 +581,15 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         }
     }
 
-    try self.hcFlush(&h, 1, total, &pending);
+    try self.hcFlush(&h, 1, h_rows, &pending);
     // Grouped cold prefill returns lazy `capture_hidden*` slices before the tail chunk runs; materialize and settle
     // streamed expert slots now so a following chunk's `fetch()` cannot overwrite still-unevaluated slot buffers.
     if (self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{h});
     var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
     for (ctxs, 0..) |ctx, i| {
         ctx.moe_seq_offset.* += @intCast(seqs[i]);
-        last_idx[i] = starts[i] + seqs[i] - 1;
+        // A trimmed forward's stream is already the per-row last tokens.
+        last_idx[i] = if (trim_tail) @intCast(i) else starts[i] + seqs[i] - 1;
         if (ctx.capture_hidden_all) |target| {
             const all = try tokenSlice(self.s, h, starts[i], seqs[i]);
             defer _ = mlx.mlx_array_free(all);
@@ -588,6 +642,34 @@ fn cudaVerifyLadder(seq: c_int, verify: bool) u32 {
 fn prefillCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, dual_nax: bool) CadenceAction {
     if (!prefillEvalCadenceApplies(seq) or (done != layers and done % cadence != 0)) return .skip;
     return if (dual_nax and cadence > 1 and done != layers) .submit else .wait;
+}
+
+/// The last-layer prefill tail trim's ctx half (Workbook #187): the caller reads the logits of the
+/// last row alone (`last_row_logits`, or `no_logits` on an interior chunk whose outputs die unread)
+/// and nothing downstream wants the pre-mixer stream or the layer outputs at every row — the trim
+/// computes the last layer's Q side, attention, output projection and FFN on row `S-1` only while
+/// K/V, RoPE, the KV append and the QSA key history still run full-width, so the decode state lands
+/// bit-exact. The verify/spec/rope variants the tail arm does not serve all decline here; the trunk
+/// half (`dist_peer`, `tp`, `w8a8`, `glp_on`, `dflash_bound`, stream_in) stays at the call site.
+pub fn tailTrimsCtx(ctx: *const ForwardCtx) bool {
+    return (ctx.last_row_logits or ctx.no_logits) and
+        ctx.capture_hidden_all == null and
+        ctx.capture_stream_all == null and
+        ctx.capture_layers == null and
+        !ctx.skip_lm_head and
+        !ctx.spec_verify and
+        !ctx.capture_ssm_seq and
+        ctx.tree == null and
+        ctx.batch_slots == null and
+        ctx.batch_rope_offsets == null and
+        ctx.head_place == null and
+        ctx.qsa_entry == null and
+        ctx.mrope_pos == null and
+        ctx.mrope_cos_cur == null and
+        ctx.head_rope_pos.ctx == null and
+        ctx.prefill_mask_add == null and
+        ctx.ablation == null and
+        ctx.pipeline_build == 0;
 }
 
 /// `x[:, start:start+len]` of a `[1, T, D]` array.
@@ -680,6 +762,17 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         ctx.cache.config.scheme != .off,
     );
 
+    // Workbook #187: when the caller reads only the last row's logits and no capture wants the
+    // full stream, the LAST full-attention layer narrows its Q side, gate, attention, o_proj and
+    // FFN to the last row — K/V, RoPE, the cache append and the QSA key history still run
+    // full-width inside `qwen4AttnTail`, so the decode state lands bit-exact. `h_seq` tracks `h`'s
+    // row count for the post-loop reads once the trim narrows it to one.
+    const trim_tail = is_prefill and batch == 1 and
+        ctx.stream_in == null and self.dist_peer == null and self.tp == null and
+        !self.config.dflash_bound and !self.glp_on and self.w8a8.mode == .off and
+        !qwen4Standin().attn and tailTrimsCtx(ctx) and ml[layerCap(cfg.num_hidden_layers) - 1].attn == .full;
+    var h_seq = seq_len;
+
     var prof = try Qwen4FwdProf.init(seq_len, h);
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
@@ -718,6 +811,48 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             _ = mlx.mlx_array_free(h);
             h = h_ple;
             try prof.lap(h, .ple);
+        }
+
+        if (trim_tail and layer_idx + 1 == layerCap(cfg.num_hidden_layers)) {
+            const si = qwen4Standin();
+            var pre: HcRead = if (si.hc) try self.hcReadStandin(h, batch, seq_len) else try self.hcReadPending(&h, &lw.hc_attn.?, batch, seq_len, &pending);
+            defer pre.deinit();
+            try prof.lap(pre.mixed, .hc_read);
+            const attn_out = try self.qwen4AttnTail(ctx, pre.mixed, &lw.attn.full, entry, li, @intCast(offset), 0, batch, seq_len, is_prefill);
+            defer _ = mlx.mlx_array_free(attn_out);
+            try prof.lap(attn_out, .attn);
+            // The last row alone flows on: stream, out and inj sliced to it, then the 1-row write.
+            const hsh = mlx.getShape(h);
+            var h_last = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&h_last, h, &.{ 0, seq_len - 1, 0 }, 3, &.{ hsh[0], seq_len, hsh[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            var inj_last = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(inj_last);
+            try mlx.check(mlx.mlx_slice(&inj_last, pre.inj, &.{ 0, seq_len - 1, 0, 0 }, 4, &.{ batch, seq_len, hc, 1 }, 4, &.{ 1, 1, 1, 1 }, 4, self.s));
+            _ = mlx.mlx_array_free(h);
+            h = try self.hcWrite(h_last, attn_out, inj_last, batch, 1);
+            try prof.lap(h, .hc_write);
+
+            var pre2: HcRead = if (si.hc) try self.hcReadStandin(h, batch, 1) else try self.hcReadPending(&h, &lw.hc_mlp.?, batch, 1, &pending);
+            defer pre2.deinit();
+            try prof.lap(pre2.mixed, .hc_read);
+            const mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
+                .moe => |*mw| try self.moeMLP(pre2.mixed, mw),
+                .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
+            };
+            defer _ = mlx.mlx_array_free(mlp_out);
+            try prof.lap(mlp_out, .mlp);
+            h = try self.hcWrite(h, mlp_out, pre2.inj, batch, 1);
+            try prof.lap(h, .hc_write);
+            h_seq = 1;
+            self.tail_trims += 1;
+            prof.endLayer(if (lw.ple != null) .ple else .attn);
+            if (is_prefill) switch (prefillCheckpoint(seq_len, layer_idx + 1, layerCap(cfg.num_hidden_layers), eval_cadence, dual_nax)) {
+                .skip => {},
+                .submit => try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(h, ctx.ssm_entries, true),
+                .wait => try evalCadencePoint(h, ctx.ssm_entries),
+            };
+            dt.layer(h, layer_idx);
+            break;
         }
 
         const si = qwen4Standin();
@@ -795,7 +930,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         dt.layer(h, layer_idx);
     }
 
-    if (stream_in != null or self.dist_peer != null) try self.hcFlush(&h, batch, seq_len, &pending);
+    if (stream_in != null or self.dist_peer != null) try self.hcFlush(&h, batch, h_seq, &pending);
     if (stream_in != null) {
         ctx.moe_seq_offset.* += @intCast(seq_len);
         return h;
@@ -807,7 +942,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         _ = mlx.mlx_array_free(h);
         h = back;
     }
-    if (ctx.capture_stream_all != null or ctx.capture_hidden != null or ctx.capture_hidden_all != null) try self.hcFlush(&h, batch, seq_len, &pending);
+    if (ctx.capture_stream_all != null or ctx.capture_hidden != null or ctx.capture_hidden_all != null) try self.hcFlush(&h, batch, h_seq, &pending);
     ctx.moe_seq_offset.* += @intCast(seq_len);
     dt.end(h);
     prof.report(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)), ctx.capture_ssm_seq, cfg.num_hidden_layers - cfg.attnCacheLayerCount(), cfg.attnCacheLayerCount());
@@ -828,12 +963,12 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     }
     if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, h);
 
-    const mix = try self.hcReadPending(&h, &self.qwen4_mixer, batch, seq_len, &pending);
+    const mix = try self.hcReadPending(&h, &self.qwen4_mixer, batch, h_seq, &pending);
     // The function-scope errdefer reads `h` at unwind time, so surrender the handle where it is released.
     _ = mlx.mlx_array_free(h);
     h = .{ .ctx = null };
     if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
-    const final = mix.mixed;
+    var final = mix.mixed;
     if (self.config.dflash_bound) if (ctx.capture_layers) |cl| {
         const n_cap = layerCap(cfg.num_hidden_layers);
         for (cl.ids, cl.out) |cid, *slot| {
@@ -842,8 +977,20 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     };
     if (ctx.skip_lm_head) return final;
     errdefer _ = mlx.mlx_array_free(final);
-    const logits = try self.lmHeadProject(final);
-    _ = mlx.mlx_array_free(final);
+    // An interior chunk's logits die unread (`no_logits`): the head never runs.
+    if (ctx.no_logits) return final;
+    // The caller reads the last row alone: the vocabulary projection skips the rest.
+    const head_in = if (ctx.last_row_logits and mlx.getShape(final)[1] > 1) blk: {
+        const fsh = mlx.getShape(final);
+        var last_f = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(last_f);
+        try mlx.check(mlx.mlx_slice(&last_f, final, &.{ 0, fsh[1] - 1, 0 }, 3, &.{ fsh[0], fsh[1], fsh[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        _ = mlx.mlx_array_free(final);
+        final = .{ .ctx = null };
+        break :blk last_f;
+    } else final;
+    const logits = try self.lmHeadProject(head_in);
+    _ = mlx.mlx_array_free(head_in);
     return logits;
 }
 
@@ -1472,6 +1619,269 @@ fn lastRowF32(alloc: std.mem.Allocator, logits: mlx.mlx_array, s: mlx.mlx_stream
     defer _ = mlx.mlx_array_free(last);
     try mlx.check(mlx.mlx_slice(&last, logits, &.{ 0, sh[1] - 1, 0 }, 3, &.{ 1, sh[1], sh[2] }, 3, &.{ 1, 1, 1 }, 3, s));
     return qwen4ReadF32(alloc, last, s);
+}
+
+test "qwen4 tail-trim gate: only last-row reads trim, every full-stream consumer declines" {
+    const allocator = testing.allocator;
+    const slot = try Qwen4TestSlot.init(allocator, 1);
+    defer slot.deinit(allocator);
+    var t_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(t_arr);
+    // The array-valued ctx fields read `.ctx != null` as "set": an empty handle is unset,
+    // so the decline cases below need one real allocation on the CPU stream.
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var real_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(real_arr);
+    try mlx.check(mlx.mlx_zeros(&real_arr, &[_]c_int{2}, 1, .float32, cpu));
+
+    // Neither signal: the forward owes every row — no trim.
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.last_row_logits = true;
+    try testing.expect(tailTrimsCtx(&slot.ctx));
+    // capture_hidden (the last row) still trims; the all-row captures decline.
+    slot.ctx.capture_hidden = &t_arr;
+    try testing.expect(tailTrimsCtx(&slot.ctx));
+    slot.ctx.capture_hidden_all = &t_arr;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.capture_hidden_all = null;
+    slot.ctx.capture_stream_all = &t_arr;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.capture_stream_all = null;
+    var cap_out: [0]mlx.mlx_array = undefined;
+    var cl: CaptureLayers = .{ .ids = &.{}, .out = &cap_out };
+    slot.ctx.capture_layers = &cl;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.capture_layers = null;
+    // The verify/spec/rope variants the tail arm does not serve all decline.
+    slot.ctx.spec_verify = true;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.spec_verify = false;
+    slot.ctx.capture_ssm_seq = true;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.capture_ssm_seq = false;
+    const tree: SpecTree = undefined;
+    slot.ctx.tree = &tree;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.tree = null;
+    const peer_ctx = &slot.ctx;
+    const slots = [_]*ForwardCtx{peer_ctx};
+    slot.ctx.batch_slots = &slots;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.batch_slots = null;
+    slot.ctx.mrope_pos = &.{0};
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.mrope_pos = null;
+    slot.ctx.head_rope_pos = real_arr;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.head_rope_pos = .{ .ctx = null };
+    slot.ctx.batch_rope_offsets = real_arr;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.batch_rope_offsets = null;
+    var hp: HeadPlace = undefined;
+    slot.ctx.head_place = &hp;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.head_place = null;
+    var qe: SSMCacheEntry = .{ .conv_state = t_arr, .ssm_state = t_arr, .initialized = false };
+    slot.ctx.qsa_entry = &qe;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.qsa_entry = null;
+    slot.ctx.skip_lm_head = true;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.skip_lm_head = false;
+    slot.ctx.prefill_mask_add = real_arr;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.prefill_mask_add = null;
+    slot.ctx.pipeline_build = 8;
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.pipeline_build = 0;
+    slot.ctx.ablation = .{ .direction = &.{}, .strength = 1, .key = 0 };
+    try testing.expect(!tailTrimsCtx(&slot.ctx));
+    slot.ctx.ablation = null;
+    // An interior chunk whose outputs are discarded trims the same way.
+    slot.ctx.last_row_logits = false;
+    slot.ctx.no_logits = true;
+    try testing.expect(tailTrimsCtx(&slot.ctx));
+}
+
+test "qwen4 prefill tail trim: last-row logits, KV and SSM state land bit-identical to the full pass (QWEN4_TEST_MODEL)" {
+    const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
+    defer if (config.ngram_table_path) |p| allocator.free(p);
+    var weights = try model_mod.loadModelWeights(io, allocator, std.mem.span(model_dir), &config, false);
+    defer weights.deinit();
+    var xfm = try Trunk.init(io, allocator, config, &weights);
+    defer xfm.deinit();
+    xfm.compileQwen4Hc();
+    xfm.compileGdnGate();
+    xfm.compileMoeRouting();
+    const n_layers = config.num_hidden_layers;
+    try testing.expect(xfm.moe_layers[n_layers - 1].attn == .full);
+
+    var toks: [96]i32 = undefined;
+    for (&toks, 0..) |*v, i| v.* = @intCast(100 + (i * 37) % 5000);
+
+    // Reference: the untrimmed pass returns every row's logits.
+    const ref_slot = try Qwen4TestSlot.init(allocator, n_layers);
+    defer ref_slot.deinit(allocator);
+    const ref_lg = try ref_slot.forward(&xfm, &toks);
+    defer _ = mlx.mlx_array_free(ref_lg);
+    try testing.expectEqual(@as(c_int, @intCast(toks.len)), mlx.getShape(ref_lg)[1]);
+
+    // Trimmed: `last_row_logits` asks for the last row alone. The final layer
+    // still lands K/V + the QSA key history for every row but runs Q, the
+    // sigmoid gate, attention, o_proj and the MoE on the last row alone, and
+    // the head projects only that row.
+    const trim_slot = try Qwen4TestSlot.init(allocator, n_layers);
+    defer trim_slot.deinit(allocator);
+    trim_slot.ctx.last_row_logits = true;
+    const trims_before = xfm.tail_trims;
+    const lg = try trim_slot.forward(&xfm, &toks);
+    defer _ = mlx.mlx_array_free(lg);
+    try testing.expect(xfm.tail_trims > trims_before);
+    try testing.expectEqual(@as(c_int, 1), mlx.getShape(lg)[1]);
+
+    // Bit-identical to the untrimmed last row (0-ULP).
+    const ref_shape = mlx.getShape(ref_lg);
+    var ref_last = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref_last);
+    try mlx.check(mlx.mlx_slice(&ref_last, ref_lg, &.{ 0, ref_shape[1] - 1, 0 }, 3, &.{ ref_shape[0], ref_shape[1], ref_shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, lg, ref_last, false, s));
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    try testing.expect(same);
+
+    // Decode state is untouched by the trim: every layer's K/V and each
+    // recurrent layer's conv/SSM state match elementwise.
+    for (ref_slot.cache.entries, trim_slot.cache.entries) |*er, *et| {
+        if (!er.initialized) continue;
+        inline for (.{ "keys", "values" }) |name| {
+            const ar = @field(er, name);
+            const at = @field(et, name);
+            if (ar.ctx != null) {
+                try mlx.check(mlx.mlx_array_eval(ar));
+                try mlx.check(mlx.mlx_array_eval(at));
+                var kve = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(kve);
+                try mlx.check(mlx.mlx_array_equal(&kve, ar, at, false, s));
+                try mlx.check(mlx.mlx_array_eval(kve));
+                var ksame = false;
+                try mlx.check(mlx.mlx_array_item_bool(&ksame, kve));
+                try testing.expect(ksame);
+            }
+        }
+    }
+    for (ref_slot.entries, trim_slot.entries) |*er, *et| {
+        for ([_]mlx.mlx_array{ er.conv_state, er.ssm_state }, [_]mlx.mlx_array{ et.conv_state, et.ssm_state }) |ar, at| {
+            if (ar.ctx == null) continue;
+            try mlx.check(mlx.mlx_array_eval(ar));
+            try mlx.check(mlx.mlx_array_eval(at));
+            var se = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(se);
+            try mlx.check(mlx.mlx_array_equal(&se, ar, at, false, s));
+            try mlx.check(mlx.mlx_array_eval(se));
+            var ssame = false;
+            try mlx.check(mlx.mlx_array_item_bool(&ssame, se));
+            try testing.expect(ssame);
+        }
+    }
+    // The QSA key history lands too: pooled blocks + raw key rows.
+    for (ref_slot.entries, trim_slot.entries) |*er, *et| {
+        try testing.expectEqual(qwen4Rows(er.qsa_pooled), qwen4Rows(et.qsa_pooled));
+        try testing.expectEqual(qwen4Rows(ssmLiveAux(er)), qwen4Rows(ssmLiveAux(et)));
+    }
+}
+
+test "qwen4 prefill rows tail trim: the joint last layer trims when no row wants hidden_all (QWEN4_TEST_MODEL)" {
+    const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
+    defer if (config.ngram_table_path) |p| allocator.free(p);
+    var weights = try model_mod.loadModelWeights(io, allocator, std.mem.span(model_dir), &config, false);
+    defer weights.deinit();
+    var xfm = try Trunk.init(io, allocator, config, &weights);
+    defer xfm.deinit();
+    xfm.compileQwen4Hc();
+    xfm.compileGdnGate();
+    xfm.compileMoeRouting();
+    const n_layers = config.num_hidden_layers;
+    try testing.expect(xfm.moe_layers[n_layers - 1].attn == .full);
+
+    const lens = [_]usize{ 40, 72, 96 };
+    var ids: [lens.len][96]i32 = undefined;
+    for (&ids, 0..) |*row, r| for (row, 0..) |*t, i| {
+        t.* = @intCast(1000 + (r * 7919 + i * 37 + (i * i) % 101) % 30000);
+    };
+
+    var slots: [lens.len]*Qwen4TestSlot = undefined;
+    for (&slots) |*sl| sl.* = try Qwen4TestSlot.init(allocator, n_layers);
+    defer for (slots) |sl| sl.deinit(allocator);
+    var row_arrs: [lens.len]mlx.mlx_array = undefined;
+    var ctxs: [lens.len]*ForwardCtx = undefined;
+    var lasts: [lens.len]mlx.mlx_array = undefined;
+    for (0..lens.len) |r| {
+        slots[r].ctx.last_row_logits = true;
+        slots[r].ctx.capture_hidden = &lasts[r];
+        lasts[r] = mlx.mlx_array_new();
+        row_arrs[r] = mlx.mlx_array_new_data(@ptrCast(&ids[r][0]), &[_]c_int{ 1, @intCast(lens[r]) }, 2, .int32);
+        ctxs[r] = &slots[r].ctx;
+    }
+    defer for (row_arrs, lasts) |a, l| {
+        _ = mlx.mlx_array_free(a);
+        _ = mlx.mlx_array_free(l);
+    };
+
+    var out: [lens.len]mlx.mlx_array = undefined;
+    const trims_before = xfm.tail_trims;
+    try xfm.forwardQwen4PrefillRows(&row_arrs, &ctxs, &out);
+    defer for (out) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try testing.expect(xfm.tail_trims > trims_before);
+    for (out) |a| try testing.expectEqual(@as(c_int, 1), mlx.getShape(a)[1]);
+    // Every row's last-position capture lands under the trim.
+    for (lasts) |l| try testing.expect(l.ctx != null);
+
+    // The untrimmed joint on fresh slots: each row's last-token logits against
+    // the trimmed arm's — the joint path's own ULP class, not solo's.
+    var refs: [lens.len]*Qwen4TestSlot = undefined;
+    for (&refs) |*sl| sl.* = try Qwen4TestSlot.init(allocator, n_layers);
+    defer for (refs) |sl| sl.deinit(allocator);
+    var ref_arrs: [lens.len]mlx.mlx_array = undefined;
+    var ref_ctxs: [lens.len]*ForwardCtx = undefined;
+    for (0..lens.len) |r| {
+        ref_arrs[r] = mlx.mlx_array_new_data(@ptrCast(&ids[r][0]), &[_]c_int{ 1, @intCast(lens[r]) }, 2, .int32);
+        ref_ctxs[r] = &refs[r].ctx;
+    }
+    defer for (ref_arrs) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var ref_out: [lens.len]mlx.mlx_array = undefined;
+    try xfm.forwardQwen4PrefillRows(&ref_arrs, &ref_ctxs, &ref_out);
+    defer for (ref_out) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (0..lens.len) |r| {
+        const trimmed = try qwen4ReadF32(allocator, out[r], s);
+        defer allocator.free(trimmed);
+        const untrimmed = try lastRowF32(allocator, ref_out[r], s);
+        defer allocator.free(untrimmed);
+        const cmp = qwen4CompareRows(trimmed, untrimmed, 1, trimmed.len);
+        try testing.expect(cmp.min_cos > 0.999);
+        try testing.expectEqual(@as(usize, 1), cmp.argmax_agree);
+    }
 }
 
 test "qwen4 prefill rows: rows of 5/37/300 tokens, cold and past a cached prefix, are no worse than solo vs an f32-stream truth (QWEN4_TEST_MODEL)" {

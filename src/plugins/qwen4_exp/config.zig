@@ -816,6 +816,8 @@ pub fn facts(c: *Config) abi.Parsed {
         .batches_decode = true,
         // Each slot's QSA keys are read per slot inside one stacked forward; the per-slot attention arm declines.
         .batch_per_slot_attn = false,
+        // A last-row prompt read projects that row alone (the last-layer tail trim, Workbook #187).
+        .prompt_last_row = true,
         .shared_readonly_state = true,
         .dflash_capture = true,
         .dflash_policy = true,

@@ -462,8 +462,14 @@ pub fn initWithOptions(
 
         // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
         if (options.prefill_rows) |group| if (options.write_through_hook == null and
-            (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
-            try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);
+            (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end)) {
+            // The joint produces the full hidden stream only when this slot's resumed forwards
+            // consume it (MTP history in the window, or a multi-token tail the MTP head captures);
+            // else `wants_hidden_all` clears and the group's last layer may tail-trim.
+            const wants_hidden_all = mtp_active and
+                (chunkNeedsMtpHistory(0, loop_end, prefix_len, mtp_hist_window) or prompt_ids.len - loop_end > 1);
+            try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null, wants_hidden_all);
+        };
 
         var pos: usize = 0;
         if (options.prefill_expected) |e| e.store(@intCast(loop_end), .monotonic);

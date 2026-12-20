@@ -530,6 +530,8 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const
         .mrope_delta = if (on_table) ec.?.mrope_delta else 0,
         .spec_verify = f.mode == .verify,
         .kv_attn_fused = sc.packed_reads,
+        // `.last_row` is the driver's name for what the trunk calls `last_row_logits` (Workbook #187).
+        .last_row_logits = f.logits == .last_row,
         .skip_lm_head = f.logits == .none,
         .ple_defer = f.defer_host and m.experts == null,
         .ple_pending = r.pending,

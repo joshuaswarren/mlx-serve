@@ -444,6 +444,151 @@ pub fn gatedFullAttnProjected(
     return self.gatedAttnTail(attn_out, gate, fa, flat_shape, batch, is_prefill, layer, skip_output);
 }
 
+/// The last prompt layer's tail pass (Workbook #187): K and V project, norm, RoPE and append over
+/// every row — the KV cache lands bit-exact — while Q, its sigmoid gate, the dense attention read
+/// and the o_proj run on the last row alone. Dense only: `qwen4AttnTail` hands a QSA-selected layer
+/// back to `gatedFullAttnProjected`, and the caller's gate already refused the verify/spec/rope arms
+/// (mrope tables, head/batch rope positions, batch slots, spec capture) the composed rope arms here
+/// do not reproduce.
+pub fn gatedFullAttnTail(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    x: mlx.mlx_array,
+    fa: *const FullAttnWeights,
+    layer: u32,
+    offset: c_int,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+) !mlx.mlx_array {
+    const cache = ctx.cache;
+    const cfg = &self.config;
+    const h_count: c_int = @intCast(cfg.num_attention_heads);
+    const kv_h: c_int = @intCast(cfg.num_key_value_heads);
+    const hd: c_int = @intCast(cfg.head_dim);
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.query_pre_attn_scalar)));
+    const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
+    const flat_shape = [_]c_int{ batch, 1, h_count * hd };
+    const last = seq_len - 1;
+
+    // Q, K, V projections: the same joined dispatch the untrimmed path runs (q/k/v are views of it),
+    // so the cache half is bit-identical; only the Q part narrows to the last row.
+    var joined: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (joined) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
+    };
+    if (fa.qkv.w.ctx != null and (self.rowGroupServes(batch * seq_len) or batch * seq_len > 16)) {
+        const all = try self.qmatmul(x, fa.qkv.w, fa.qkv.s, fa.qkv.b);
+        defer _ = mlx.mlx_array_free(all);
+        for (&joined, 0..) |*p, i| {
+            p.* = mlx.mlx_array_new();
+            try fa.qkv.part(p, all, i, self.s);
+        }
+    }
+    const own = joined[0].ctx == null;
+    var q_full = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_full);
+    const q_src = if (!own) joined[0] else blk: {
+        q_full = try self.attnProj(x, fa.q_w, fa.q_s, fa.q_b, batch == 1 and !is_prefill, layer);
+        break :blk q_full;
+    };
+    var q_proj = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_proj);
+    {
+        const qsh = mlx.getShape(q_src);
+        try mlx.check(mlx.mlx_slice(&q_proj, q_src, &.{ 0, last, 0 }, 3, &.{ qsh[0], seq_len, qsh[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+    }
+    const k_proj = if (!own) joined[1] else try self.attnProj(x, fa.k_w, fa.k_s, fa.k_b, batch == 1 and !is_prefill, layer);
+    defer if (own) {
+        _ = mlx.mlx_array_free(k_proj);
+    };
+    const v_proj = if (!own) joined[2] else try self.attnProj(x, fa.v_w, fa.v_s, fa.v_b, batch == 1 and !is_prefill, layer);
+    defer if (own) {
+        _ = mlx.mlx_array_free(v_proj);
+    };
+
+    var queries: mlx.mlx_array = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(queries);
+    var gate: mlx.mlx_array = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gate);
+    if (cfg.attn_output_gate) {
+        const q_gate_shape = [_]c_int{ batch, 1, h_count, hd * 2 };
+        var q_gate_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_gate_r);
+        try mlx.check(mlx.mlx_reshape(&q_gate_r, q_proj, &q_gate_shape, 4, self.s));
+        var split_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(split_vec);
+        try mlx.check(mlx.mlx_split(&split_vec, q_gate_r, 2, -1, self.s));
+        if (mlx.mlx_vector_array_size(split_vec) != 2) return error.UnexpectedSplitCount;
+        try mlx.check(mlx.mlx_vector_array_get(&queries, split_vec, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&gate, split_vec, 1));
+    } else {
+        const q_shape = [_]c_int{ batch, 1, h_count, hd };
+        try mlx.check(mlx.mlx_reshape(&queries, q_proj, &q_shape, 4, self.s));
+    }
+
+    const kv_shape = [_]c_int{ batch, seq_len, kv_h, hd };
+    var k_r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_r);
+    var v_r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v_r);
+    try mlx.check(mlx.mlx_reshape(&k_r, k_proj, &kv_shape, 4, self.s));
+    try mlx.check(mlx.mlx_reshape(&v_r, v_proj, &kv_shape, 4, self.s));
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+    var v_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v_t);
+    try mlx.check(mlx.mlx_transpose_axes(&v_t, v_r, &perm, 4, self.s));
+
+    // Q/K norms + the composed partial RoPE (the caller refused the fused-kernel variants by gating
+    // their ctx fields, so the plain chain is what the untrimmed pass ran at this width).
+    const use_yarn = self.yarnActive();
+    const rope_base = mlx.mlx_optional_float{
+        .value = self.config.rope_theta,
+        .has_value = !use_yarn,
+    };
+    const rope_freqs: mlx.mlx_array = if (use_yarn) self.rope_freqs_yarn.? else .{ .ctx = null };
+    const q_normed = try self.rmsNorm(queries, fa.q_norm);
+    defer _ = mlx.mlx_array_free(q_normed);
+    const k_normed = try self.rmsNorm(k_r, fa.k_norm);
+    defer _ = mlx.mlx_array_free(k_normed);
+    var q_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_t);
+    var k_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_t);
+    try mlx.check(mlx.mlx_transpose_axes(&q_t, q_normed, &perm, 4, self.s));
+    try mlx.check(mlx.mlx_transpose_axes(&k_t, k_normed, &perm, 4, self.s));
+    var q_rope = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_rope);
+    var k_rope = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_rope);
+    const eff_offset: c_int = offset + (if (ctx.mrope_pos != null) ctx.mrope_delta else 0);
+    try mlx.check(mlx.mlx_fast_rope(&q_rope, q_t, rope_dims, false, rope_base, 1.0, eff_offset + last, rope_freqs, self.s));
+    try mlx.check(mlx.mlx_fast_rope(&k_rope, k_t, rope_dims, false, rope_base, 1.0, eff_offset, rope_freqs, self.s));
+    if (use_yarn) try self.yarnScaleQK(&q_rope, &k_rope);
+
+    var kv_view = try cache.update(layer, k_rope, v_t, self.s, 0);
+    defer kv_view.deinit();
+    const full_k = kv_view.k;
+    const full_v = kv_view.v;
+
+    // The last row sees the whole context: at qlen=1 the causal alignment is that row ↔ the final
+    // position, so the same kernel chain the untrimmed prefill runs serves it identically.
+    var attn_out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(attn_out);
+    const none_mask = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none_mask);
+    if (try fusedSdpa256Prefill(self.s, q_rope, full_k, full_v, attn_scale, 0)) |fused| {
+        _ = mlx.mlx_array_free(attn_out);
+        attn_out = fused;
+    } else if (try splitCausalSdpa(self.s, q_rope, full_k, full_v, attn_scale)) |split_out| {
+        _ = mlx.mlx_array_free(attn_out);
+        attn_out = split_out;
+    } else {
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_rope, full_k), self.s));
+    }
+    return self.gatedAttnTail(attn_out, gate, fa, flat_shape, batch, is_prefill, layer, false);
+}
+
 /// Shared tail of `gatedFullAttnWith`: transpose the attention output back
 /// to [B,S,H,D], apply the optional sigmoid output gate, flatten, project.
 /// One copy so the batched-decode branch cannot drift from the serial one.
