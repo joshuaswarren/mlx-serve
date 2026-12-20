@@ -140,7 +140,7 @@ fn fingerprint(l: *const Linear) ?u64 {
     const head_n = @min(w.n, 512);
     const tail_n = @min(w.n - head_n, 512);
     h.update(w.p[0..head_n]);
-    if (tail_n > 0) h.update(w.p[w.n - tail_n ..]);
+    if (tail_n > 0) h.update(w.p[w.n - tail_n .. w.n]);
     return h.final();
 }
 
@@ -202,7 +202,7 @@ fn rowNormsUp(a: std.mem.Allocator, x: mlx.mlx_array, s: mlx.mlx_stream) ![]f64 
 
 /// The int8 proxy of a `[r, hidden]` f32 chunk, plus its dequantized values for the residual.
 fn proxyChunk(chunk: mlx.mlx_array, s: mlx.mlx_stream) !struct { q: [3]mlx.mlx_array, dq: mlx.mlx_array } {
-    const qv = mlx.mlx_vector_array_new();
+    var qv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(qv);
     try mlx.check(mlx.mlx_quantize(&qv, chunk, mlx.mlx_optional_int.some(PROXY_GS), mlx.mlx_optional_int.some(PROXY_BITS), "affine", .{ .ctx = null }, s));
     var q: [3]mlx.mlx_array = undefined;
