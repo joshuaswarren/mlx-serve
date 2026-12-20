@@ -346,10 +346,15 @@ fn calibrate(b: *Built, l: *const Linear, s: mlx.mlx_stream) !void {
     }
 
     var screen_ns: i128 = 0;
+    var proxy_ns: i128 = 0;
+    var part_ns: i128 = 0;
+    var exact_ns: i128 = 0;
     for (0..2) |_| {
         const t0 = nowNs();
         const pdot = try qmmProxy(b, x, s);
         defer _ = mlx.mlx_array_free(pdot);
+        try mlx.check(mlx.mlx_array_eval(pdot));
+        const t1 = nowNs();
         var ev = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ev);
         try mlx.check(mlx.mlx_argpartition_axis(&ev, pdot, @intCast(@as(i64, @intCast(b.vocab)) - SEED_MIN), 2, s));
@@ -361,6 +366,8 @@ fn calibrate(b: *Built, l: *const Linear, s: mlx.mlx_stream) !void {
             const ones = [_]c_int{ 1, 1, 1 };
             try mlx.check(mlx.mlx_slice(&ids, ev, &lo, 3, &hi, 3, &ones, 3, s));
         }
+        try mlx.check(mlx.mlx_array_eval(ids));
+        const t2 = nowNs();
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_reshape(&flat, ids, &.{@intCast(SEED_MIN)}, 1, s));
@@ -385,10 +392,13 @@ fn calibrate(b: *Built, l: *const Linear, s: mlx.mlx_stream) !void {
         }
         try mlx.check(mlx.mlx_array_eval(dots));
         screen_ns = nowNs() - t0;
+        proxy_ns = t1 - t0;
+        part_ns = t2 - t1;
+        exact_ns = nowNs() - t0 - proxy_ns - part_ns;
     }
 
     b.armed = screen_ns * 6 < head_ns * 5;
-    log.info("[head-screen] calibrated: head {d:.2}ms vs screened-est {d:.2}ms — {s}\n", .{ @as(f64, @floatFromInt(head_ns)) / 1e6, @as(f64, @floatFromInt(screen_ns)) / 1e6, if (b.armed) "armed" else "declined (full head wins)" });
+    log.info("[head-screen] calibrated: head {d:.2}ms vs screened-est {d:.2}ms (proxy {d:.2} + partition {d:.2} + exact {d:.2}) — {s}\n", .{ @as(f64, @floatFromInt(head_ns)) / 1e6, @as(f64, @floatFromInt(screen_ns)) / 1e6, @as(f64, @floatFromInt(proxy_ns)) / 1e6, @as(f64, @floatFromInt(part_ns)) / 1e6, @as(f64, @floatFromInt(exact_ns)) / 1e6, if (b.armed) "armed" else "declined (full head wins)" });
 }
 
 fn qmmProxy(b: *const Built, x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
