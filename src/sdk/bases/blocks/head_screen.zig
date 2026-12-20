@@ -326,57 +326,66 @@ fn calibrate(b: *Built, l: *const Linear, s: mlx.mlx_stream) !void {
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_array_eval(x));
 
-    const t0 = nowNs();
-    var full = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(full);
-    if (l.s.ctx != null) {
-        try mlx.check(mlx.mlx_quantized_matmul(&full, x, l.w, l.s, l.b, true, mlx.mlx_optional_int.some(@intCast(l.group_size)), mlx.mlx_optional_int.some(@intCast(l.bits)), l.mode.cstr(), s));
-    } else {
-        var wt = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wt);
-        try mlx.check(mlx.mlx_transpose_axes(&wt, l.w, &.{ 1, 0 }, 2, s));
-        try mlx.check(mlx.mlx_matmul(&full, x, wt, s));
+    // Two laps each: the first pays Metal JIT for the screen's kernels (the head's are usually already
+    // warm from the caller's forwards), the second times steady state so the arm verdict isn't a compile race.
+    var head_ns: i128 = 0;
+    for (0..2) |_| {
+        const t0 = nowNs();
+        var full = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(full);
+        if (l.s.ctx != null) {
+            try mlx.check(mlx.mlx_quantized_matmul(&full, x, l.w, l.s, l.b, true, mlx.mlx_optional_int.some(@intCast(l.group_size)), mlx.mlx_optional_int.some(@intCast(l.bits)), l.mode.cstr(), s));
+        } else {
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_transpose_axes(&wt, l.w, &.{ 1, 0 }, 2, s));
+            try mlx.check(mlx.mlx_matmul(&full, x, wt, s));
+        }
+        try mlx.check(mlx.mlx_array_eval(full));
+        head_ns = nowNs() - t0;
     }
-    try mlx.check(mlx.mlx_array_eval(full));
-    const head_ns = nowNs() - t0;
 
-    const pdot = try qmmProxy(b, x, s);
-    defer _ = mlx.mlx_array_free(pdot);
-    var ev = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ev);
-    try mlx.check(mlx.mlx_argpartition_axis(&ev, pdot, @intCast(@as(i64, @intCast(b.vocab)) - SEED_MIN), 2, s));
-    var ids = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ids);
-    {
-        const lo = [_]c_int{ 0, 0, @intCast(b.vocab - SEED_MIN) };
-        const hi = [_]c_int{ 1, 1, @intCast(b.vocab) };
-        const ones = [_]c_int{ 1, 1, 1 };
-        try mlx.check(mlx.mlx_slice(&ids, ev, &lo, 3, &hi, 3, &ones, 3, s));
+    var screen_ns: i128 = 0;
+    for (0..2) |_| {
+        const t0 = nowNs();
+        const pdot = try qmmProxy(b, x, s);
+        defer _ = mlx.mlx_array_free(pdot);
+        var ev = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ev);
+        try mlx.check(mlx.mlx_argpartition_axis(&ev, pdot, @intCast(@as(i64, @intCast(b.vocab)) - SEED_MIN), 2, s));
+        var ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids);
+        {
+            const lo = [_]c_int{ 0, 0, @intCast(b.vocab - SEED_MIN) };
+            const hi = [_]c_int{ 1, 1, @intCast(b.vocab) };
+            const ones = [_]c_int{ 1, 1, 1 };
+            try mlx.check(mlx.mlx_slice(&ids, ev, &lo, 3, &hi, 3, &ones, 3, s));
+        }
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, ids, &.{@intCast(SEED_MIN)}, 1, s));
+        var gw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gw);
+        try mlx.check(mlx.mlx_take_axis(&gw, l.w, flat, 0, s));
+        var dots = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dots);
+        if (l.s.ctx != null) {
+            var gs = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gs);
+            var gb = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gb);
+            try mlx.check(mlx.mlx_take_axis(&gs, l.s, flat, 0, s));
+            try mlx.check(mlx.mlx_take_axis(&gb, l.b, flat, 0, s));
+            try mlx.check(mlx.mlx_quantized_matmul(&dots, x, gw, gs, gb, true, mlx.mlx_optional_int.some(@intCast(l.group_size)), mlx.mlx_optional_int.some(@intCast(l.bits)), l.mode.cstr(), s));
+        } else {
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_transpose_axes(&wt, gw, &.{ 1, 0 }, 2, s));
+            try mlx.check(mlx.mlx_matmul(&dots, x, wt, s));
+        }
+        try mlx.check(mlx.mlx_array_eval(dots));
+        screen_ns = nowNs() - t0;
     }
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_reshape(&flat, ids, &.{@intCast(SEED_MIN)}, 1, s));
-    var gw = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gw);
-    try mlx.check(mlx.mlx_take_axis(&gw, l.w, flat, 0, s));
-    var dots = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dots);
-    if (l.s.ctx != null) {
-        var gs = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gs);
-        var gb = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gb);
-        try mlx.check(mlx.mlx_take_axis(&gs, l.s, flat, 0, s));
-        try mlx.check(mlx.mlx_take_axis(&gb, l.b, flat, 0, s));
-        try mlx.check(mlx.mlx_quantized_matmul(&dots, x, gw, gs, gb, true, mlx.mlx_optional_int.some(@intCast(l.group_size)), mlx.mlx_optional_int.some(@intCast(l.bits)), l.mode.cstr(), s));
-    } else {
-        var wt = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wt);
-        try mlx.check(mlx.mlx_transpose_axes(&wt, gw, &.{ 1, 0 }, 2, s));
-        try mlx.check(mlx.mlx_matmul(&dots, x, wt, s));
-    }
-    try mlx.check(mlx.mlx_array_eval(dots));
-    const screen_ns = nowNs() - t0 - head_ns;
 
     b.armed = screen_ns * 6 < head_ns * 5;
     log.info("[head-screen] calibrated: head {d:.2}ms vs screened-est {d:.2}ms — {s}\n", .{ @as(f64, @floatFromInt(head_ns)) / 1e6, @as(f64, @floatFromInt(screen_ns)) / 1e6, if (b.armed) "armed" else "declined (full head wins)" });
