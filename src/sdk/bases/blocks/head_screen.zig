@@ -594,7 +594,7 @@ test "head screen: engaged decode emits the full head's top-bound values and -in
     try testing.expect(forwards_screened.load(.monotonic) == before + 1);
     // The full head on the same lane.
     const want = try row_exact.linear(.off, &g, &l, x);
-    var both = mlx.mlx_vector_array_new_value(want);
+    const both = mlx.mlx_vector_array_new_value(want);
     defer _ = mlx.mlx_vector_array_free(both);
     _ = mlx.mlx_vector_array_append_value(both, y);
     try mlx.check(mlx.mlx_eval(both));
@@ -659,7 +659,7 @@ test "head screen: dense head arm" {
     }
     const y = (try forward(&g, &l, .off, x, bound)) orelse return error.ScreenDeclined;
     const want = try @import("head.zig").project(&g, &l, x);
-    var both = mlx.mlx_vector_array_new_value(want);
+    const both = mlx.mlx_vector_array_new_value(want);
     defer _ = mlx.mlx_vector_array_free(both);
     _ = mlx.mlx_vector_array_append_value(both, y);
     try mlx.check(mlx.mlx_eval(both));

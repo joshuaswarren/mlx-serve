@@ -1,6 +1,7 @@
 //! copied_from: sdk/blocks/linear/qmatmul.zig (`lmHeadProject`) and engines/mlx/forward/encoder_head.zig
 //! (`denseHead`, `embedProjection`). The output projections: the LM head and the embedding projection head.
 
+const std = @import("std");
 const ops = @import("../../../mlx/ops.zig");
 const block = @import("../block.zig");
 const Linear = @import("linear.zig").Linear;
