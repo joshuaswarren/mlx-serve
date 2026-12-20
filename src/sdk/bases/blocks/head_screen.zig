@@ -96,10 +96,17 @@ var mu: os_mutex.Mutex = .{};
 pub var forwards_screened: std.atomic.Value(u64) = .init(0);
 pub var rows_surviving: std.atomic.Value(u64) = .init(0);
 var declines: std.atomic.Value(u64) = .init(0);
+/// The most recent null-return reason — observable in tests where scoped logs don't reach the runner output.
+pub var last_decline: []const u8 = "none";
 
 /// A decline logs why for its first few occurrences: a screen that never engages is a silent regression.
 fn decline(comptime why: []const u8) ?Array {
+    last_decline = why;
     if (declines.fetchAdd(1, .monotonic) <= 3) log.info("[head-screen] declined: " ++ why ++ "\n", .{});
+    return null;
+}
+fn declineBuilt(comptime why: []const u8) ?*Built {
+    _ = decline(why);
     return null;
 }
 
@@ -381,27 +388,33 @@ fn qmmProxy(b: *const Built, x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array
 
 /// The screen for `l`, building (and calibrating) on first ask; null when the head isn't served or the screen lost.
 fn screenFor(l: *const Linear, s: mlx.mlx_stream) ?*Built {
-    if (!serves(l)) return null;
+    if (!serves(l)) return declineBuilt("not served");
     const key: Key = .{ .w = @intFromPtr(l.w.ctx), .s = @intFromPtr(l.s.ctx), .b = @intFromPtr(l.b.ctx) };
     mu.lock();
     defer mu.unlock();
     if (screens.get(key)) |b| {
-        const fp = fingerprint(l) orelse return null; // buffer not host-readable yet: keep the entry, decline
-        if (fp == b.fingerprint) return if (b.armed) b else null;
+        const fp = fingerprint(l) orelse return declineBuilt("fingerprint unreadable"); // buffer not host-readable yet: keep the entry, decline
+        // An unreadable-at-build fingerprint (0) upgrades on its first read instead of forcing a rebuild.
+        if (b.fingerprint == 0) {
+            b.fingerprint = fp;
+            return if (b.armed) b else declineBuilt("not armed");
+        }
+        if (fp == b.fingerprint) return if (b.armed) b else declineBuilt("not armed");
         _ = screens.remove(key);
         b.deinit();
         std.heap.c_allocator.destroy(b);
+        _ = decline("fingerprint changed; rebuilt");
     }
     const b = build(std.heap.c_allocator, l, s) catch |e| {
         log.warn("[head-screen] proxy build failed ({s}); full head\n", .{@errorName(e)});
-        return null;
+        return declineBuilt("build failed");
     };
     screens.put(std.heap.c_allocator, key, b) catch {
         b.deinit();
         std.heap.c_allocator.destroy(b);
-        return null;
+        return declineBuilt("registry full");
     };
-    return if (b.armed) b else null;
+    return if (b.armed) b else declineBuilt("not armed after build");
 }
 
 /// k-th largest of `vals` (descending); `vals.len >= k`.
@@ -445,7 +458,7 @@ fn exactDots(g: *Graph, l: *const Linear, lane: row_exact.Lane, x: Array, ids: A
 
 /// The screened head forward, or null to take the plain path. `x` is `[1, 1, hidden]` (decode, one slot).
 pub fn forward(g: *Graph, l: *const Linear, lane: row_exact.Lane, x: Array, bound: u32) !?Array {
-    if (bound == 0 or bound > BOUND_MAX) return null;
+    if (bound == 0 or bound > BOUND_MAX) return decline("bound out of range");
     const scr = screenFor(l, g.s) orelse return null;
     const vocab = scr.vocab;
     const hidden = scr.hidden;
@@ -609,7 +622,10 @@ test "head screen: engaged decode emits the full head's top-bound values and -in
     }
 
     const before = forwards_screened.load(.monotonic);
-    const y = (try forward(&g, &l, .off, x, bound)) orelse return error.ScreenDeclined;
+    const y = (try forward(&g, &l, .off, x, bound)) orelse {
+        std.debug.print("[head-screen] engaged decline: {s}\n", .{last_decline});
+        return error.ScreenDeclined;
+    };
     try testing.expect(forwards_screened.load(.monotonic) == before + 1);
     // The full head on the same lane, widened to f32 for the host read (bf16→f32 is injective, so
     // equality still certifies the emitted bits).
@@ -679,7 +695,10 @@ test "head screen: dense head arm" {
             std.heap.c_allocator.destroy(kv.value);
         }
     }
-    const y = (try forward(&g, &l, .off, x, bound)) orelse return error.ScreenDeclined;
+    const y = (try forward(&g, &l, .off, x, bound)) orelse {
+        std.debug.print("[head-screen] dense decline: {s}\n", .{last_decline});
+        return error.ScreenDeclined;
+    };
     const want = try g.astype(try @import("head.zig").project(&g, &l, x), .float32);
     const yf = try g.astype(y, .float32);
     const both = mlx.mlx_vector_array_new_value(want);
@@ -790,7 +809,10 @@ test "head screen: a real qwen3 pack's head certifies decode parity (QWEN3_TEST_
     }
 
     const before = forwards_screened.load(.monotonic);
-    const y = (try forward(&g, &l, .off, x, bound)) orelse return error.ScreenDeclined;
+    const y = (try forward(&g, &l, .off, x, bound)) orelse {
+        std.debug.print("[head-screen] real-pack decline: {s}\n", .{last_decline});
+        return error.ScreenDeclined;
+    };
     try testing.expect(forwards_screened.load(.monotonic) == before + 1);
     const want = try g.astype(if (l.s.ctx != null) try row_exact.linear(.off, &g, &l, x) else try @import("head.zig").project(&g, &l, x), .float32);
     const yf = try g.astype(y, .float32);
