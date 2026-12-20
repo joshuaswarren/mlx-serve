@@ -688,6 +688,130 @@ test "head screen: dense head arm" {
     try testing.expect(n_surv >= bound and n_surv < V);
 }
 
+test "head screen: a real qwen3 pack's head certifies decode parity (QWEN3_TEST_MODEL)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const dir_z = env.get(.QWEN3_TEST_MODEL) orelse return error.SkipZigTest;
+    const s = mlx.gpuStream();
+
+    // hidden_size and the quantization declaration come from config.json, parsed here rather than
+    // through sdk/config (the kit boundary lint bars engine-reaching config imports from sdk/bases).
+    const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{std.mem.span(dir_z)});
+    defer a.free(cfg_path);
+    const cfg_file = try std.Io.Dir.openFileAbsolute(io, cfg_path, .{});
+    defer cfg_file.close(io);
+    var read_buf: [8192]u8 = undefined;
+    var reader_state = cfg_file.reader(io, &read_buf);
+    const cfg_raw = try reader_state.interface.allocRemaining(a, .limited(8 * 1024 * 1024));
+    defer a.free(cfg_raw);
+    const cfg_parsed = try std.json.parseFromSlice(std.json.Value, a, cfg_raw, .{});
+    defer cfg_parsed.deinit();
+    const cfg_obj = cfg_parsed.value.object;
+    const hidden_json = cfg_obj.get("hidden_size") orelse return error.SkipZigTest;
+    const hidden: u32 = @intCast(hidden_json.integer);
+    var declared_quant = false;
+    if (cfg_obj.get("quantization")) |q| {
+        if (q.object.get("bits")) |v| declared_quant = v.integer != 0;
+    }
+
+    var ws = try @import("../../weights/load.zig").loadWeights(io, a, std.mem.span(dir_z));
+    defer ws.deinit();
+
+    // The head as the loader names it: lm_head.*, else the tied embedding.
+    const tied = ws.get("lm_head.weight") == null;
+    const base: []const u8 = if (tied) "model.embed_tokens" else "lm_head";
+    var nb: [96]u8 = undefined;
+    var l: Linear = .{ .w = ws.get(try std.fmt.bufPrint(&nb, "{s}.weight", .{base})) orelse return error.SkipZigTest };
+    l.s = ws.get(try std.fmt.bufPrint(&nb, "{s}.scales", .{base})) orelse .{};
+    l.b = ws.get(try std.fmt.bufPrint(&nb, "{s}.biases", .{base})) orelse .{};
+    if (l.s.ctx != null) {
+        // Geometry is the truth (a pack can override quantization per tensor): solve (bits, gs) from
+        // the packed shapes against the declared hidden width.
+        const qp = @import("../../quant/params.zig").affineParamsFromGeometry(l.w, l.s, hidden) orelse return error.SkipZigTest;
+        l.bits = qp.bits;
+        l.group_size = qp.group_size;
+        l.mode = qp.mode;
+    } else if (declared_quant) return error.SkipZigTest; // declared quant but no scales alongside the head
+    if (!serves(&l)) return error.SkipZigTest; // a geometry or mode this screen doesn't take
+    const V = vocabOf(&l);
+    const bound: u32 = 64;
+
+    var g = Graph.init(a, s);
+    defer g.deinit();
+    // x: a real head row's direction scaled to hidden-state magnitude plus a small perturbation — a decode
+    // hidden correlates with a few vocab rows, which is what makes the bound tight on real weights.
+    const row: c_int = @intCast(V / 2);
+    const wr = try g.slice(l.w, &.{ row, 0 }, &.{ row + 1, @intCast(mlx.getShape(l.w)[1]) });
+    var xd: Array = undefined;
+    if (l.s.ctx != null) {
+        const s_cols: c_int = @intCast(mlx.getShape(l.s)[1]);
+        const sr = try g.slice(l.s, &.{ row, 0 }, &.{ row + 1, s_cols });
+        const br = try g.slice(l.b, &.{ row, 0 }, &.{ row + 1, s_cols });
+        var dq = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_dequantize(&dq, wr, sr, br, mlx.mlx_optional_int.some(@intCast(l.group_size)), mlx.mlx_optional_int.some(@intCast(l.bits)), l.mode.cstr(), .{ .ctx = null }, .{ .value = .bfloat16, .has_value = true }, s));
+        xd = try g.adopt(dq);
+    } else xd = wr;
+    var prng = std.Random.DefaultPrng.init(9);
+    const nbuf = try a.alloc(f32, hidden);
+    defer a.free(nbuf);
+    for (nbuf) |*v| v.* = prng.random().floatNorm(f32) * 0.1;
+    const noise = try g.astype(try g.adopt(mlx.mlx_array_new_data(nbuf.ptr, &[_]c_int{ 1, 1, @intCast(hidden) }, 3, .float32)), .bfloat16);
+    const scaled = try g.mulScalar(try g.reshape(xd, &.{ 1, 1, @intCast(hidden) }), 4.0);
+    const x = try g.add(scaled, noise);
+
+    // Force the arm as the synthetic tests do: the certificate is what this asserts, on the pack's own weights.
+    {
+        mu.lock();
+        defer mu.unlock();
+        const b = try build(std.heap.c_allocator, &l, s);
+        b.armed = true;
+        const key: Key = .{ .w = @intFromPtr(l.w.ctx), .s = @intFromPtr(l.s.ctx), .b = @intFromPtr(l.b.ctx) };
+        try screens.put(std.heap.c_allocator, key, b);
+    }
+    defer {
+        mu.lock();
+        defer mu.unlock();
+        const key: Key = .{ .w = @intFromPtr(l.w.ctx), .s = @intFromPtr(l.s.ctx), .b = @intFromPtr(l.b.ctx) };
+        if (screens.fetchRemove(key)) |kv| {
+            kv.value.deinit();
+            std.heap.c_allocator.destroy(kv.value);
+        }
+    }
+
+    const before = forwards_screened.load(.monotonic);
+    const y = (try forward(&g, &l, .off, x, bound)) orelse return error.ScreenDeclined;
+    try testing.expect(forwards_screened.load(.monotonic) == before + 1);
+    const want = try g.astype(if (l.s.ctx != null) try row_exact.linear(.off, &g, &l, x) else try @import("head.zig").project(&g, &l, x), .float32);
+    const yf = try g.astype(y, .float32);
+    const both = mlx.mlx_vector_array_new_value(want);
+    defer _ = mlx.mlx_vector_array_free(both);
+    _ = mlx.mlx_vector_array_append_value(both, yf);
+    try mlx.check(mlx.mlx_eval(both));
+    const yd = mlx.mlx_array_data_float32(yf).?[0..V];
+    const wd = mlx.mlx_array_data_float32(want).?[0..V];
+    const top = try a.alloc(usize, V);
+    defer a.free(top);
+    for (top, 0..) |*t, i| t.* = i;
+    const wds: []const f32 = wd;
+    std.mem.sort(usize, top, wds, struct {
+        fn lt(w: []const f32, pa: usize, pb: usize) bool {
+            return w[pa] > w[pb];
+        }
+    }.lt);
+    var n_surv: usize = 0;
+    for (yd, 0..) |v, i| {
+        if (v == -std.math.inf(f32)) continue;
+        n_surv += 1;
+        try testing.expectEqual(wd[i], v);
+    }
+    log.info("[head-screen] real pack: V={d} survivors={d} ({d:.2}%)\n", .{ V, n_surv, 100.0 * @as(f64, @floatFromInt(n_surv)) / @as(f64, @floatFromInt(V)) });
+    try testing.expect(n_surv >= bound and n_surv < V);
+    for (top[0..bound]) |i| try testing.expect(yd[i] != -std.math.inf(f32));
+    try testing.expectEqual(wd[top[0]], yd[top[0]]);
+}
+
 test "head screen: gates decline" {
     const testing = std.testing;
     const l0: Linear = .{};
