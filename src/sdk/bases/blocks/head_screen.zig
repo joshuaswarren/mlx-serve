@@ -130,9 +130,11 @@ fn vocabOf(l: *const Linear) usize {
     return @intCast(mlx.getShape(l.w)[0]);
 }
 
+const ResidentBytes = struct { p: [*]const u8, n: usize };
+
 /// `w`'s resident bytes, host-side (a loaded weight is already evaluated: no dispatch). null = the buffer isn't
 /// host-readable this call — the caller declines, keeps the entry, and asks again next forward.
-fn weightBytes(l: *const Linear) ?struct { p: [*]const u8, n: usize } {
+fn weightBytes(l: *const Linear) ?ResidentBytes {
     const raw: ?[*]const u8 = switch (mlx.mlx_array_dtype(l.w)) {
         .uint32 => @ptrCast(mlx.mlx_array_data_uint32(l.w)),
         .float32 => @ptrCast(mlx.mlx_array_data_float32(l.w)),
@@ -145,7 +147,7 @@ fn weightBytes(l: *const Linear) ?struct { p: [*]const u8, n: usize } {
     return .{ .p = p, .n = mlx.mlx_array_size(l.w) * mlx.mlx_array_itemsize(l.w) };
 }
 
-fn fingerprintResident(w: struct { p: [*]const u8, n: usize }) u64 {
+fn fingerprintResident(w: ResidentBytes) u64 {
     var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
     h.update(std.mem.asBytes(&w.n));
     const head_n = @min(w.n, 512);
