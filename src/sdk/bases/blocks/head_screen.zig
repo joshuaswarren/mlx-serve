@@ -145,12 +145,7 @@ fn weightBytes(l: *const Linear) ?struct { p: [*]const u8, n: usize } {
     return .{ .p = p, .n = mlx.mlx_array_size(l.w) * mlx.mlx_array_itemsize(l.w) };
 }
 
-/// `w`'s fingerprint: size + head/tail bytes, for the registry-collision guard. CPU-only (a GPU slice+eval per
-/// decode forward would stall every token).
-fn fingerprint(l: *const Linear) ?u64 {
-    // A resident weight evals in O(1); a still-lazy one materializes here — `data_*` derefs a null state on it.
-    mlx.check(mlx.mlx_array_eval(l.w)) catch return null;
-    const w = weightBytes(l) orelse return null;
+fn fingerprintResident(w: struct { p: [*]const u8, n: usize }) u64 {
     var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
     h.update(std.mem.asBytes(&w.n));
     const head_n = @min(w.n, 512);
@@ -158,6 +153,15 @@ fn fingerprint(l: *const Linear) ?u64 {
     h.update(w.p[0..head_n]);
     if (tail_n > 0) h.update(w.p[w.n - tail_n .. w.n]);
     return h.final();
+}
+
+/// `w`'s fingerprint: size + head/tail bytes, for the registry-collision guard. CPU-only once the weight is
+/// resident — an eval per decode forward stalls the stream every token, so a still-lazy weight is the only
+/// call that pays one (`data_*` derefs a null state on it, so `arrayIsAvailable` gates both).
+fn fingerprint(l: *const Linear) ?u64 {
+    if (!mlx.arrayIsAvailable(l.w)) mlx.check(mlx.mlx_array_eval(l.w)) catch return null;
+    const w = weightBytes(l) orelse return null;
+    return fingerprintResident(w);
 }
 
 /// One chunk's dense f32 rows `[r1-r0, hidden]` (the head's own dequant path, or a cast for a dense head).
