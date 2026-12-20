@@ -614,7 +614,8 @@ test "head screen: engaged decode emits the full head's top-bound values and -in
     const top = try testing.allocator.alloc(usize, V);
     defer testing.allocator.free(top);
     for (top, 0..) |*t, i| t.* = i;
-    std.mem.sort(usize, top, wd, struct {
+    const wds: []const f32 = wd;
+    std.mem.sort(usize, top, wds, struct {
         fn lt(w: []const f32, a: usize, b: usize) bool {
             return w[a] > w[b];
         }
