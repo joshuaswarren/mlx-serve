@@ -289,6 +289,13 @@ fn build(a: std.mem.Allocator, l: *const Linear, s: mlx.mlx_stream) !*Built {
     return b;
 }
 
+/// Nanosecond monotonic clock for the one-time calibration lap (no `Io` reaches this unit).
+fn nowNs() i128 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i128, @intCast(ts.sec)) * 1_000_000_000 + @as(i128, @intCast(ts.nsec));
+}
+
 /// One-shot timing: the screened path (proxy pass + gathers + survivor pass) vs the full head pass. Arms the
 /// screen only when it wins by a margin — on a head whose proxy reads MORE bytes but no faster lane, it never
 /// engages.
@@ -303,7 +310,7 @@ fn calibrate(b: *Built, l: *const Linear, s: mlx.mlx_stream) !void {
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_array_eval(x));
 
-    var timer = try std.time.Timer.start();
+    const t0 = nowNs();
     var full = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(full);
     if (l.s.ctx != null) {
@@ -315,7 +322,7 @@ fn calibrate(b: *Built, l: *const Linear, s: mlx.mlx_stream) !void {
         try mlx.check(mlx.mlx_matmul(&full, x, wt, s));
     }
     try mlx.check(mlx.mlx_array_eval(full));
-    const head_ns = timer.lap();
+    const head_ns = nowNs() - t0;
 
     const pdot = try qmmProxy(b, x, s);
     defer _ = mlx.mlx_array_free(pdot);
@@ -353,7 +360,7 @@ fn calibrate(b: *Built, l: *const Linear, s: mlx.mlx_stream) !void {
         try mlx.check(mlx.mlx_matmul(&dots, x, wt, s));
     }
     try mlx.check(mlx.mlx_array_eval(dots));
-    const screen_ns = timer.lap();
+    const screen_ns = nowNs() - t0 - head_ns;
 
     b.armed = screen_ns * 6 < head_ns * 5;
     log.info("[head-screen] calibrated: head {d:.2}ms vs screened-est {d:.2}ms — {s}\n", .{ @as(f64, @floatFromInt(head_ns)) / 1e6, @as(f64, @floatFromInt(screen_ns)) / 1e6, if (b.armed) "armed" else "declined (full head wins)" });
