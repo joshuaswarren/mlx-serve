@@ -134,6 +134,8 @@ fn weightBytes(l: *const Linear) ?struct { p: [*]const u8, n: usize } {
 /// `w`'s fingerprint: size + head/tail bytes, for the registry-collision guard. CPU-only (a GPU slice+eval per
 /// decode forward would stall every token).
 fn fingerprint(l: *const Linear) ?u64 {
+    // A resident weight evals in O(1); a still-lazy one materializes here — `data_*` derefs a null state on it.
+    mlx.check(mlx.mlx_array_eval(l.w)) catch return null;
     const w = weightBytes(l) orelse return null;
     var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
     h.update(std.mem.asBytes(&w.n));
