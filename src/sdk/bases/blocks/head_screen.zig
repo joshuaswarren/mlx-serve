@@ -483,7 +483,8 @@ pub fn forward(g: *Graph, l: *const Linear, lane: row_exact.Lane, x: Array, boun
     defer _ = mlx.mlx_array_free(part);
     try mlx.check(mlx.mlx_argpartition_axis(&part, ub, @intCast(@as(i64, @intCast(vocab)) - @as(i64, @intCast(M))), 2, g.s));
     const seeds = try g.slice(part, &.{ 0, 0, @intCast(vocab - M) }, &.{ 1, 1, @intCast(vocab) });
-    const seed_dots = try exactDots(g, l, lane, x, seeds);
+    // Widened before the host read: `data_float32` on a bf16 array reinterprets (and overruns) the buffer.
+    const seed_dots = try g.astype(try exactDots(g, l, lane, x, seeds), .float32);
     try mlx.check(mlx.mlx_array_eval(seed_dots));
     const sd = mlx.mlx_array_data_float32(seed_dots) orelse return error.NoData;
     for (sd[0..M]) |v| if (!std.math.isFinite(v)) return decline("seed dots not finite");
