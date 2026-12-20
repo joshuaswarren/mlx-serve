@@ -602,13 +602,15 @@ test "head screen: engaged decode emits the full head's top-bound values and -in
     const before = forwards_screened.load(.monotonic);
     const y = (try forward(&g, &l, .off, x, bound)) orelse return error.ScreenDeclined;
     try testing.expect(forwards_screened.load(.monotonic) == before + 1);
-    // The full head on the same lane.
-    const want = try row_exact.linear(.off, &g, &l, x);
+    // The full head on the same lane, widened to f32 for the host read (bf16→f32 is injective, so
+    // equality still certifies the emitted bits).
+    const want = try g.astype(try row_exact.linear(.off, &g, &l, x), .float32);
+    const yf = try g.astype(y, .float32);
     const both = mlx.mlx_vector_array_new_value(want);
     defer _ = mlx.mlx_vector_array_free(both);
-    _ = mlx.mlx_vector_array_append_value(both, y);
+    _ = mlx.mlx_vector_array_append_value(both, yf);
     try mlx.check(mlx.mlx_eval(both));
-    const yd = mlx.mlx_array_data_float32(y).?[0..V];
+    const yd = mlx.mlx_array_data_float32(yf).?[0..V];
     const wd = mlx.mlx_array_data_float32(want).?[0..V];
 
     // Every survivor's value is bit-identical to the full head's; every pruned row is -inf;
@@ -669,12 +671,13 @@ test "head screen: dense head arm" {
         }
     }
     const y = (try forward(&g, &l, .off, x, bound)) orelse return error.ScreenDeclined;
-    const want = try @import("head.zig").project(&g, &l, x);
+    const want = try g.astype(try @import("head.zig").project(&g, &l, x), .float32);
+    const yf = try g.astype(y, .float32);
     const both = mlx.mlx_vector_array_new_value(want);
     defer _ = mlx.mlx_vector_array_free(both);
-    _ = mlx.mlx_vector_array_append_value(both, y);
+    _ = mlx.mlx_vector_array_append_value(both, yf);
     try mlx.check(mlx.mlx_eval(both));
-    const yd = mlx.mlx_array_data_float32(y).?[0..V];
+    const yd = mlx.mlx_array_data_float32(yf).?[0..V];
     const wd = mlx.mlx_array_data_float32(want).?[0..V];
     var n_surv: usize = 0;
     for (yd, 0..) |v, i| {
