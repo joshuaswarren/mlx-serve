@@ -428,6 +428,14 @@ fn screenFor(l: *const Linear, s: mlx.mlx_stream) ?*Built {
         log.warn("[head-screen] proxy build failed ({s}); full head\n", .{@errorName(e)});
         return declineBuilt("build failed");
     };
+    if (!b.armed) {
+        // A declined screen never runs its proxy: keep only the identity so the ~hidden*vocab proxy
+        // bytes aren't billed to the model for the rest of its residency.
+        for ([_]*mlx.mlx_array{ &b.pq, &b.ps, &b.pb, &b.radius }) |a| {
+            _ = mlx.mlx_array_free(a.*);
+            a.* = mlx.mlx_array_new();
+        }
+    }
     screens.put(std.heap.c_allocator, key, b) catch {
         b.deinit();
         std.heap.c_allocator.destroy(b);
