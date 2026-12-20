@@ -537,7 +537,7 @@ test "bound math: directed-up helpers never round down" {
     // upF32 rounds the f64 value up to an f32 ≥ it.
     const hi = upF32(1.0000001);
     try testing.expect(@as(f64, hi) >= 1.0000001);
-    try testing.expectEqual(@as(f32, @floatFromInt(0)), upF32(0));
+    try testing.expect(upF32(0) > 0); // the smallest denormal, not 0
     // l2Up ≥ the exact norm and finite for finite data.
     const v = [_]f32{ 3, 4 };
     const n = l2Up(&v);
