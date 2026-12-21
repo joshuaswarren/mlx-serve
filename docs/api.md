@@ -87,6 +87,18 @@ A streaming `/v1/chat/completions` request may set `"return_progress": true`. Wh
 
 Guard: `tests/test_return_progress.sh`.
 
+### Rollout groups (`X-Group-Id`)
+
+`X-Group-Id: <id>` on a chat, completion, messages, responses or speech request marks it as a member of a rollout
+group (the ArtRL serving pattern). The group names the request's prefix-cache namespace INSTEAD of the weight
+identity: requests in one group share prefix-KV entries even when a hot adapter/LoRA swap lands between them, so a
+rollout that swaps weights per step keeps its prefix hits rather than re-prefilling (ArtRL reports 92-97% across
+weight syncs). Two consequences, both the
+point of the header: prefix reuse inside a group is approximate across weight changes — send it only where the
+caller accepts that (RL rollouts, adapter A/B sweeps over one prompt bank); and an ungrouped request is untouched —
+the default namespace still keys by adapter id exactly as before. `+glp` and ablation requests keep their own split
+inside a group.
+
 ## POST /v1/messages (Anthropic)
 
 ```bash

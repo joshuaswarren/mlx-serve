@@ -314,6 +314,7 @@ pub fn handleStreamingGeneration(
         .return_progress = return_progress,
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
+        .group_id = stream.group_key,
         .glp = stream.glp,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,

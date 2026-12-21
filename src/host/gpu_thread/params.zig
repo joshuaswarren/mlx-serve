@@ -253,6 +253,10 @@ pub const SubmitParams = struct {
     /// The request's LoRA adapter (`--lora-module` alias, `sdk/weights/lora.zig` `serverAdapterId`): the
     /// engine stamps it onto the plugin forward, and it keys the slot's cache variant. 0 = the base model.
     adapter_id: u64 = 0,
+    /// The request's rollout group (`X-Group-Id`, `Conn.groupTag`): folded into the slot's cache variant
+    /// so a group keeps its own prefix-KV namespace across hot adapter/weight swaps — the serving-side
+    /// half of salting the cache per group instead of resetting it. 0 = ungrouped.
+    group_id: u64 = 0,
     /// The request named the model's `+glp` variant: steered with the vector its load armed (`abi.Forward.glp`).
     glp: bool = false,
     /// A spoken reply (the model's `SpeechFacts`); null = text only.

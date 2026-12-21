@@ -81,6 +81,7 @@ pub fn handle(
         .priority = stream.priority,
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
+        .group_id = stream.group_key,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,

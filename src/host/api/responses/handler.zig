@@ -960,6 +960,7 @@ fn handleResponsesInner(
             .kv_attn_verify_fused = kv_attn.verify_fused,
             .logprobs_n = 0,
             .kv_quant_config = kv_quant_override,
+            .group_id = stream.group_key,
             .glp = stream.glp,
         });
         var ts = StreamingTokenStream.initFromStream(running.?.stream, stream_mode, eos_slice);

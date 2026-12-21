@@ -41,6 +41,21 @@ pub const NextResult = union(enum) {
     err: void,
 };
 
+/// The slot's prefix-cache namespace (`ModuleBinding.variant`). Ungrouped requests key it by what
+/// changes the model's state: an ablation's key, else the adapter id, plus the GLP steer. A request
+/// carrying `X-Group-Id` (an ArtRL rollout group) keys it by the GROUP instead of the weight identity:
+/// a hot adapter/LoRA swap inside the group keeps the group's prefix KV rather than flushing it —
+/// the cross-weight reuse is the contract the group header opts into. 0 = the shared default.
+fn cacheVariant(params: SubmitParams) u64 {
+    const glp_v: u64 = if (params.glp) glp.cache_variant else 0;
+    if (params.group_id != 0) {
+        const ablation_v: u64 = if (params.ablation) |a| a.key else 0;
+        const h = std.hash.Wyhash.hash(0x6772_6f75_7062, std.mem.asBytes(&params.group_id));
+        return ablation_v ^ glp_v ^ (if (h == 0) 1 else h);
+    }
+    return (if (params.ablation) |a| a.key else params.adapter_id) ^ glp_v;
+}
+
 /// Per-request state. Owned by the Scheduler from `submit` until `complete`.
 pub const Slot = struct {
     allocator: std.mem.Allocator,
@@ -399,7 +414,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = (if (params.ablation) |a| a.key else params.adapter_id) ^ (if (params.glp) glp.cache_variant else 0),
+            .cache_variant = cacheVariant(params),
             .priority = params.priority,
         };
 
@@ -798,4 +813,47 @@ test "a +glp request keys its own prefix-cache variant and asks its forwards to 
     defer steered.deinit();
     try testing.expect(!plain.ctx.glp and plain.cache_variant == 0);
     try testing.expect(steered.ctx.glp and steered.cache_variant != 0);
+}
+
+test "an X-Group-Id request keys its prefix-cache variant by the group: adapter swaps inside it keep the namespace, other groups and ungrouped traffic do not" {
+    const testing = std.testing;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+
+    // Ungrouped: the adapter id is the weight salt, as before.
+    params.adapter_id = 11;
+    const a11 = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer a11.deinit();
+    params.adapter_id = 22;
+    const a22 = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer a22.deinit();
+    try testing.expect(a11.cache_variant != a22.cache_variant);
+
+    // Grouped: the group names the namespace; the adapter swap inside it does not move it.
+    params.group_id = 0x6761_0000_0000_000a;
+    params.adapter_id = 11;
+    const g11 = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer g11.deinit();
+    params.adapter_id = 22;
+    const g22 = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer g22.deinit();
+    try testing.expect(g11.cache_variant == g22.cache_variant);
+    try testing.expect(g11.cache_variant != a11.cache_variant and g11.cache_variant != a22.cache_variant);
+
+    // Another group, and the ungrouped base, are other namespaces.
+    params.group_id = 0x6762_0000_0000_000b;
+    params.adapter_id = 11;
+    const gb = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer gb.deinit();
+    try testing.expect(gb.cache_variant != g11.cache_variant);
+    params.group_id = 0;
+    params.adapter_id = 0;
+    const base = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer base.deinit();
+    try testing.expect(base.cache_variant == 0);
 }

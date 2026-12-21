@@ -230,6 +230,7 @@ pub fn handleAnthropicStreaming(
         .mrope_delta = mrope.delta,
         .kv_quant_config = kv_quant_override,
         .adapter_id = stream.adapter_id,
+        .group_id = stream.group_key,
         .glp = stream.glp,
     });
     var ts = StreamingTokenStream.initFromStream(running.?.stream, stream_mode, eos_token_ids);
