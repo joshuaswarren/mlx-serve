@@ -67,6 +67,11 @@ pub const DFLASH_PROBE_STREAK: u8 = 2;
 /// on a full-accept streak (unlocks full block width quickly on code without widening prose).
 pub const DFLASH_WIDE_JUMP_MIN_M: u32 = 3;
 pub const DFLASH_WIDE_JUMP_MIN_ACC: f32 = 0.70;
+/// Solo serial ticks a `.company`-yielded slot must see before DFlash re-arms. Every
+/// `nextDflash` call is a serial tick — the batched group never reaches it — so the count
+/// only advances while the slot has no company. Four ticks rides out a one-slot gap
+/// (~a few decode steps) without delaying real recovery by a measurable amount.
+pub const DFLASH_COMPANY_REARM_TICKS: u64 = 4;
 
 /// A request's round-policy state (`dflash_policy.zig`).
 pub const DflashPol = struct {
@@ -168,11 +173,23 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     }
 
     if (self.spec_disabled_runtime) {
-        const tok_opt = try self.next(allocator);
-        if (tok_opt == null) return null;
-        const tokens = try allocator.alloc(u32, 1);
-        tokens[0] = tok_opt.?;
-        return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
+        // A `.company` yield is the one runtime disable that lifts: this call only
+        // happens on the serial path (the batched group never reaches `nextDflash`),
+        // so `disabled_steps` counts solo ticks. The batched plain rounds never
+        // captured target hiddens, so re-arming rebases the assistant context.
+        if (self.spec_disable_reason == .company) {
+            self.disabled_steps += 1;
+            if (self.disabled_steps >= DFLASH_COMPANY_REARM_TICKS) {
+                try self.dflashRearmFromCompany(allocator);
+            }
+        }
+        if (self.spec_disabled_runtime) {
+            const tok_opt = try self.next(allocator);
+            if (tok_opt == null) return null;
+            const tokens = try allocator.alloc(u32, 1);
+            tokens[0] = tok_opt.?;
+            return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
+        }
     }
 
     // The round policy: a plain tick runs on the serial pipeline (or via the resident MTP head
@@ -1365,6 +1382,43 @@ pub fn dflashDrainMtpToDflash(self: *Generator, allocator: std.mem.Allocator) !v
     self.mtp_regime_clock = null;
     self.spec_round_prev_width = null;
     self.spec_round_prev_width2 = null;
+}
+
+/// Re-arm after a `.company` yield once the slot ticks solo again. The batched
+/// plain rounds never captured target hiddens, so the assistant context cannot
+/// be brought forward — `appendContext` asserts contiguity and the skipped
+/// positions have no captures. Rebase it to a late start at the trunk cursor
+/// instead: the same self-consistent state a hot-prefix-cache restore produces
+/// (`DflashCtx.base_pos`), from which plain and drafted rounds rebuild it one
+/// committed row at a time. Draft quality re-warms over the next rounds;
+/// verify keeps output exact throughout.
+pub fn dflashRearmFromCompany(self: *Generator, allocator: std.mem.Allocator) !void {
+    std.debug.assert(self.spec_disabled_runtime);
+    std.debug.assert(self.spec_disable_reason == .company);
+    std.debug.assert(self.dflash != null and self.dflash_ctx != null);
+    const s = self.xfm.s;
+    const dctx = &self.dflash_ctx.?;
+    // Parked captures belong to positions inside the company stretch — the
+    // rebase discards them with the rest of the stale context.
+    for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
+    self.dflash_pending.clearRetainingCapacity();
+    self.dflash_pending_rounds = 0;
+    self.dflash_pending_rows = 0;
+    try self.dflashDrainMtpToDflash(allocator);
+    try dctx.cache.truncate(0, s);
+    if (dctx.anchor.ctx != null) {
+        _ = mlx.mlx_array_free(dctx.anchor);
+        dctx.anchor = .{ .ctx = null };
+    }
+    // Same cursor rule as the round path: moe/GDN and hybrid trunks position
+    // from `moe_seq_offset`, the rest from `cache.step`.
+    const moe_path = self.xfm.moe_layers != null or plugin_driver.positionsOf(self.xfm) == .gdn;
+    const hybrid_path = plugin_driver.positionsOf(self.xfm) == .hybrid;
+    dctx.base_pos = if (moe_path or hybrid_path) self.ctx.moe_seq_offset.* else self.ctx.cache.step;
+    self.spec_disabled_runtime = false;
+    self.spec_disable_reason = .none;
+    self.disabled_steps = 0;
+    log.info("  dflash=re-enabled (company cleared; assistant context rebased to {d})\n", .{dctx.base_pos});
 }
 
 /// Tell the drafting backoff what a drafted round bought: the fallback rounds its tokens would

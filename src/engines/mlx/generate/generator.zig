@@ -815,6 +815,7 @@ pub const Generator = struct {
     pub const dflashRecordDrafted = @import("../spec/dflash.zig").dflashRecordDrafted;
     pub const dflashMtpFallbackActive = @import("../spec/dflash.zig").dflashMtpFallbackActive;
     pub const dflashDrainMtpToDflash = @import("../spec/dflash.zig").dflashDrainMtpToDflash;
+    pub const dflashRearmFromCompany = @import("../spec/dflash.zig").dflashRearmFromCompany;
     pub const dflashPlainMs = @import("../spec/dflash.zig").dflashPlainMs;
     pub const dflashRowsFor = @import("../spec/dflash.zig").dflashRowsFor;
     pub const dflashPolicyRows = @import("../spec/dflash.zig").dflashPolicyRows;
