@@ -218,9 +218,9 @@ pub const StreamingInputs = struct {
     }
 };
 
-/// What H3 holds when it keeps every piece loaded between requests: the text encoder, the WHOLE DiT (the AdaLN
-/// weights stay, since they serve any schedule), both VAEs, the LoRA and the request's activations. Zero when a size
-/// is unknown, which never keeps anything.
+/// What H3 holds when it keeps every piece loaded between requests: the text encoder, the DiT's resident share (the
+/// whole file when its AdaLN weights stay, as they serve any schedule), both VAEs, the LoRA and the request's
+/// activations. Zero when a size is unknown, which never keeps anything.
 pub fn residentBytes(te: u64, dit_file: u64, vaes: u64, lora: u64, activations: u64) u64 {
     if (te == 0 or dit_file == 0) return 0;
     return te + dit_file + vaes + lora + activations;
@@ -354,14 +354,19 @@ pub fn plan(in: PlanIn) Plan {
     const avail = availBytes(host, in.gpu_limit, gpu);
     const full = in.gpu_limit != 0 and gpu >= in.gpu_limit;
     const init_held = if (in.init) in.encode_held else 0;
-    const need = residentBytes(sz.te, sz.dit_file, sz.video_vae + sz.audio_vae, sz.turbo_lora, @max(in.activations, init_held));
+    // The engine keeps the text encoder, the DiT, the adapters and both decoders loaded, and the
+    // next request's `cache_now` credits those bytes back. A resident Realita DiT releases its
+    // AdaLN weights when it precomputes its tables; a resident H3 DiT keeps them. Billing the
+    // DiT or a decoder at more than the resident set holds prices it twice.
+    const dit_held = ditResidentBytes(sz.dit_file, in.streaming);
+    const need = residentBytes(sz.te, dit_held, sz.video_vae + sz.audio_vae, sz.turbo_lora, @max(in.activations, init_held));
     const margin = residentMargin(in.total_ram);
     if (in.may_keep and keepResident(avail, 0, need, margin)) {
         const set = need - @max(in.activations, init_held);
         const lift = encodeLift(in.billed_lift, in.total_ram, avail -| margin, set + in.encode_held);
-        // Only credit the core weights. Codecs can be partial or quantized and
-        // a Realita resident releases the AdaLN matrices after precomputation.
-        return .{ .resident = sz.te + ditResidentBytes(sz.dit_file, in.streaming), .lift = lift };
+        // What stays loaded: the text encoder, the DiT's resident share, the
+        // adapters and both decoders — the request's transients are gone.
+        return .{ .resident = set, .lift = lift };
     }
     if (in.init and (avail > 0 or full) and sz.video_vae + in.encode_held > avail)
         return .{ .refused = .{ .what = .encode, .need = sz.video_vae + in.encode_held, .avail = avail } };
@@ -703,6 +708,32 @@ test "h3 plan: warming up with a long clip never credits transient memory" {
     try std.testing.expectEqual(plain.p.resident.?, clip.p.resident.?);
     try std.testing.expect(clip.p.resident.? <= flash8.te + flash8.dit_file + flash8.video_vae + flash8.audio_vae);
     try std.testing.expectEqual(clip.p.resident.?, flashPlan(256 * GB, 240 * GB, 0, 256, 256, 22, false).p.resident.?);
+}
+
+test "h3 plan: a resident set credits both decoders, so the next request keeps it warm" {
+    const GB: u64 = 1 << 30;
+    // 64 GB Mac, 48 GB free: the set fits resident, and afterwards the engine holds the text
+    // encoder, the DiT and both decoders. `plan` reports all of it, so the next request's
+    // `cache_now` credits the decoders back; crediting only TE + DiT billed them twice and the
+    // Mac dropped to the staged plan and reloaded.
+    const first = flashPlan(64 * GB, 48 * GB, 0, 256, 256, 22, false);
+    const kept = first.p.resident orelse return error.ExpectedResident;
+    try std.testing.expectEqual(flash8.te + flash8.dit_file + flash8.video_vae + flash8.audio_vae, kept);
+    const next = flashPlan(64 * GB, 48 * GB - kept, kept, 256, 256, 22, false);
+    try std.testing.expect(next.p.resident != null);
+}
+
+test "h3 plan: a resident Realita set credits the DiT share it holds beside both codecs" {
+    const GB: u64 = 1 << 30;
+    // A Realita (streaming) resident drops the AdaLN weights once it precomputes its tables, so
+    // both the set it needs and the set it reports price the DiT at its resident share.
+    var req = flashPlan(64 * GB, 44 * GB, 0, 256, 256, 22, false).in;
+    req.streaming = true;
+    const kept = plan(req).resident orelse return error.ExpectedResident;
+    try std.testing.expectEqual(flash8.te + ditResidentBytes(flash8.dit_file, true) + flash8.video_vae + flash8.audio_vae, kept);
+    req.host_avail = 44 * GB - kept;
+    req.cache_now = kept;
+    try std.testing.expect(plan(req).resident != null);
 }
 
 test "h3 plan: other apps' memory shrinks the lift, and an encode that cannot fit even unlifted is refused" {
