@@ -75,14 +75,19 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
     };
 }
 
-/// The YaRN denominators and the f32 `[head_dim]` attention-factor table, as the engine's init builds them (whole
-/// head rotated; the engine reads the YaRN block's `truncate` only from `rope_parameters`, so it is always on here).
+/// The YaRN denominators, one per rotated pair (the whole head rotates).
+pub fn yarnFreqs(c: *const config.Config, out: []f64) void {
+    const y = c.yarn.?;
+    computeYarnFreqs(out, c.head_dim, 1.0, c.rope_theta, y.factor, y.beta_fast, y.beta_slow, y.orig_max, c.yarn_truncate);
+}
+
+/// The YaRN denominators and the f32 `[head_dim]` attention-factor table, as the engine's init builds them.
 fn yarnTables(o: *loader.Owned, c: *const config.Config) ![2]Array {
     const y = c.yarn.?;
     const half: usize = c.head_dim / 2;
     const f64s = try gpa.alloc(f64, half);
     defer gpa.free(f64s);
-    computeYarnFreqs(f64s, c.head_dim, 1.0, c.rope_theta, y.factor, y.beta_fast, y.beta_slow, y.orig_max, true);
+    yarnFreqs(c, f64s);
     const f32s = try gpa.alloc(f32, c.head_dim);
     defer gpa.free(f32s);
     for (f64s, 0..) |v, i| f32s[i] = @floatCast(v);

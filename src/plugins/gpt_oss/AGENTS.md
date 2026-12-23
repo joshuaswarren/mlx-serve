@@ -22,8 +22,9 @@ Served (see "Served").
 - Decode-attn-quant side copies through laguna's `DecodeCopies`. Load refuses by name: missing per-expert biases (only
   the biased sorted path is here).
 - Sliding layers keep a ring of window + 2048 rows (`CacheFacts.sliding_ring`, `kv.appendSliding`).
-- Legacy quirk mirrored: the config's YaRN `truncate: false` is NOT read (the engine reads `truncate` only from
-  `rope_parameters`), so the frequencies are the truncated ones. Worth checking against mlx-lm before flipping.
+- YaRN `truncate: false` (every released config) leaves the ramp's bounds unrounded, as OpenAI's reference, HF and
+  mlx-lm do. The legacy rounded them: the tapes' packs say `truncate: true`, and `yarn-untruncated-v1` keeps prompts
+  cached under the rounded ramp from being restored.
 - Proof (`proof_test.zig`): 4-bit, and bf16 with decode-attn-quant off and on, bit-equal to the recorded
   `forwardMoeWith` (steps crossing the window, captures, greedy). Mutations: no expert bias, no mscale, no sinks, no
   YaRN table: each fails. The decode window mask is all-visible over a window-sized view (dropping it is bit-equal
@@ -43,7 +44,6 @@ gguf kernels off their sentinels, float ones dense (the loader's bf16; `llama/lo
 q8_0 table, head and attention, mxfp4 experts and a bf16 router replays tapes recorded live against the legacy
 forward (`fixtures/gguf-*.tape`, recorded on a pre-deletion tree with this plugin; dropping the projection biases
 failed them there).
-YaRN `truncate: false` matches the legacy (logged for after).
 
 ## Rules moved from the root AGENTS.md
 

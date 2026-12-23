@@ -43,6 +43,8 @@ pub const Config = struct {
     scale: f32 = 0,
     rope_theta: f32 = 1000000.0,
     yarn: ?fam.Yarn = null,
+    /// The YaRN block's `truncate`: round the ramp's bounds to whole dims (HF's default; gpt-oss ships false).
+    yarn_truncate: bool = true,
     sliding_window: u32 = 0,
     global: [max_layers]bool = @splat(false),
     num_experts: u32,
@@ -118,6 +120,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         if (field(rs.object, "factor")) |v| y.factor = @floatCast(float(v) orelse return unsupported("YaRN factor"));
         if (field(rs.object, "beta_fast")) |v| y.beta_fast = @floatCast(float(v) orelse return unsupported("YaRN beta_fast"));
         if (field(rs.object, "beta_slow")) |v| y.beta_slow = @floatCast(float(v) orelse return unsupported("YaRN beta_slow"));
+        if (field(rs.object, "truncate")) |v| c.yarn_truncate = if (v == .bool) v.bool else return unsupported("YaRN truncate");
         if (y.orig_max == 0 or y.factor <= 0) return unsupported("the YaRN block");
         if (y.factor > 1.0) y.attention_factor = 0.1 * @log(y.factor) + 1.0;
         c.yarn = y;
@@ -128,6 +131,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 
     var p: abi.Parsed = .{ .caps = .{ .dflash_capture = true } };
     p.cache.sliding_ring = sliding_ring.rows(c.sliding_window);
+    // An SSD root written with the rounded ramp holds keys at other rotations.
+    if (!c.yarn_truncate) p.cache.layout_namespace = abi.Str.of("yarn-untruncated-v1");
     p.chat = .{ .thinking_default = .on, .reasoning_dialect = .harmony };
     const s = &p.shell;
     s.* = .{
@@ -198,10 +203,28 @@ test "gpt_oss config: YaRN with the computed mscale, the experts, Harmony's term
     defer freeParsed(&p);
     const c = of(&p);
     try testing.expectApproxEqAbs(@as(f32, 1.3465735902799727), c.yarn.?.attention_factor, 1e-6);
+    try testing.expect(!c.yarn_truncate);
+    try testing.expectEqualStrings("yarn-untruncated-v1", p.cache.layout_namespace.slice());
     try testing.expectEqual(@as(u32, 32), c.num_experts);
     try testing.expectEqual(@as(u32, 4), c.top_k);
     try testing.expect(!c.global[0] and c.global[1]);
     try testing.expectEqualSlices(u32, &.{ 200002, 200012 }, p.shell.eos[0..p.shell.eos_count]);
     try testing.expectEqual(@as(u64, 4096 * 32), p.shell.context_cap);
     try testing.expect(!p.caps.batches_decode);
+}
+
+test "gpt_oss config: YaRN without `truncate` rounds as HF does and keeps its cache root; a malformed one is refused" {
+    const cases = [_]struct { []const u8, bool }{ .{ "", true }, .{ ",\"truncate\":true", true }, .{ ",\"truncate\":\"no\"", false } };
+    for (cases) |case| {
+        const json = try std.mem.replaceOwned(u8, testing.allocator, gpt_oss_20b, ",\"truncate\":false", case[0]);
+        defer testing.allocator.free(json);
+        const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
+        const dir = mem.packDir();
+        var p: abi.Parsed = .{};
+        try testing.expectEqual(case[1], parse(&dir, abi.Str.of(json), .{}, null, true, &p).isOk());
+        if (!case[1]) continue;
+        defer freeParsed(&p);
+        try testing.expect(of(&p).yarn_truncate);
+        try testing.expectEqual(@as(usize, 0), p.cache.layout_namespace.len);
+    }
 }

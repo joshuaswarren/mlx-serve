@@ -58,7 +58,6 @@ Declared today:
 - **Mistral-7B-Instruct-v0.3**: the streamed reply starts with a space the non-streamed one trims (stream and
   non-stream must be the same bytes); tools render through the `default` template as injected text, not the pack's
   named `tool_use` template (`[AVAILABLE_TOOLS]`, which transformers picks but which drops the system turn).
-- **`gpt_oss` YaRN `truncate: false`** is ignored; check against mlx-lm.
 - **A loop cut inside a buffered tool call delivers nothing** on a tools request (the cut lands before the call
   resolves).
 - **K2-Horizon** with a JSON schema keeps thinking off.

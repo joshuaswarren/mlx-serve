@@ -17,12 +17,13 @@ const E = 8;
 const I = 128;
 const VOCAB = 256;
 
+// The tapes were recorded with the ramp's bounds rounded, so these packs say `truncate: true`.
 fn configJson(comptime quantized: bool) []const u8 {
     return "{\"model_type\":\"gpt_oss\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":4," ++
         "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":64,\"num_local_experts\":8,\"experts_per_token\":2," ++
         "\"rms_norm_eps\":1e-05,\"layer_types\":[\"sliding_attention\",\"full_attention\",\"sliding_attention\",\"full_attention\"]," ++
         "\"max_position_embeddings\":131072,\"rope_scaling\":{\"beta_fast\":32.0,\"beta_slow\":1.0,\"factor\":32.0," ++
-        "\"original_max_position_embeddings\":4096,\"rope_type\":\"yarn\",\"truncate\":false},\"rope_theta\":150000," ++
+        "\"original_max_position_embeddings\":4096,\"rope_type\":\"yarn\",\"truncate\":true},\"rope_theta\":150000," ++
         "\"sliding_window\":4,\"swiglu_limit\":7.0,\"tie_word_embeddings\":false,\"vocab_size\":256,\"eos_token_id\":200002" ++
         (if (quantized) ",\"quantization\":{\"group_size\":64,\"bits\":4}" else "") ++ "}";
 }
@@ -198,7 +199,7 @@ const gguf_json = "{\"architectures\":[\"GptOssForCausalLM\"],\"model_type\":\"g
     "\"sliding_attention\",\"full_attention\"],\"max_position_embeddings\":131072,\"num_attention_heads\":4," ++
     "\"num_experts_per_tok\":2,\"num_hidden_layers\":4,\"num_key_value_heads\":2,\"num_local_experts\":8," ++
     "\"rms_norm_eps\":1e-05,\"rope_scaling\":{\"beta_fast\":32.0,\"beta_slow\":1.0,\"factor\":32.0," ++
-    "\"original_max_position_embeddings\":4096,\"rope_type\":\"yarn\",\"truncate\":false},\"rope_theta\":150000," ++
+    "\"original_max_position_embeddings\":4096,\"rope_type\":\"yarn\",\"truncate\":true},\"rope_theta\":150000," ++
     "\"sliding_window\":4,\"swiglu_limit\":7.0,\"tie_word_embeddings\":false,\"vocab_size\":256," ++
     "\"quantization\":{\"group_size\":32,\"bits\":4,\"mode\":\"gguf\"}}";
 
@@ -224,10 +225,11 @@ test "gpt_oss plugin: a --mlx-gguf pack is bit-equal on the legacy parse's Model
 }
 
 /// A released pack's config (`fixtures/mlx_lm/`, `mlx-community_gpt-oss-20b-MXFP4-Q8`) at this proof pack's geometry, on the legacy parse's
-/// ModelConfig: every key the released config adds, and its own values of the ones listed, reach both forwards.
+/// ModelConfig: every key the released config adds, and its own values of the ones listed, reach both forwards
+/// (`rope_scaling` is the pack's: the released one differs only in `truncate`, which the tape predates).
 fn realCase(comptime seed: u64) !void {
     const real = @embedFile("../../engines/mlx/plugin/fixtures/mlx_lm/mlx-community_gpt-oss-20b-MXFP4-Q8.json");
-    const json = try both.atGeometry(real, configJson(true), &.{ "rope_scaling", "swiglu_limit", "max_position_embeddings", "eos_token_id" }, &.{});
+    const json = try both.atGeometry(real, configJson(true), &.{ "swiglu_limit", "max_position_embeddings", "eos_token_id" }, &.{});
     defer std.testing.allocator.free(json);
     var p = fixture.Pack.init(seed);
     defer p.deinit();
@@ -241,6 +243,22 @@ fn realCase(comptime seed: u64) !void {
 
 test "gpt_oss plugin: the released gpt-oss-20b-MXFP4-Q8 config at the proof geometry is bit-equal to the legacy forward" {
     try realCase(0x90a1);
+}
+
+// Denominators from mlx-lm's `YarnRoPE` for this config; with rounded bounds pair 17 reads 4387.
+test "gpt_oss plugin: the released config's YaRN frequencies are the reference's (`truncate: false`)" {
+    const abi = @import("../../abi/plugin.zig");
+    const config = @import("config.zig");
+    const json = @embedFile("../../engines/mlx/plugin/fixtures/mlx_lm/mlx-community_gpt-oss-20b-MXFP4-Q8.json");
+    const mem: @import("../../sdk/root.zig").fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try std.testing.expect(config.parse(&dir, abi.Str.of(json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var freqs: [HD / 2]f64 = undefined;
+    plugin.yarnFreqs(config.of(&p), &freqs);
+    const want = [_]struct { usize, f64 }{ .{ 0, 1 }, .{ 8, 19.67989671 }, .{ 9, 31.54007388 }, .{ 12, 147.167912 }, .{ 15, 950.0266042 }, .{ 17, 7732.833615 }, .{ 18, 26103.65443 }, .{ 31, 3307412.668 } };
+    for (want) |w| try std.testing.expectApproxEqRel(w[1], freqs[w[0]], 1e-6);
 }
 
 test "gpt_oss plugin: every shape its parse declines is refused by name, or fails the legacy parse as it always did" {
