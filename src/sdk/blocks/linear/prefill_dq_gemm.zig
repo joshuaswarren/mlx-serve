@@ -38,7 +38,7 @@ pub fn prefillDqGemmMinRows(bits: u32) usize {
 /// admission bill needs.
 pub fn prefillDqGemmRowFloor(bits: u32, ultra_nax: bool, n: usize, k: usize) usize {
     const base = prefillDqGemmMinRows(bits);
-    // Off NAX stock qmm is the 32x32 steel tile the base floors were tuned against. On the Ultra's NAX
+    // Off NAX stock qmm is the 32x32 steel tile the base floors were tuned against (64x32 on M1). On the Ultra's NAX
     // stock qmm is the fused kernel, which holds out to ~0.9 * min(N, K) rows once both N and K are
     // 4096 or more. Below that (Flash-Next's K 640, K 2560 and N 2560 shapes) and at K >= 3N, where
     // the dequantized GEMM runs MLX's split-K kernel, dequant+GEMM wins from the base floor.

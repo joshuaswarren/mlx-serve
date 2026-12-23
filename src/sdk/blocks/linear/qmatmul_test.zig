@@ -4,6 +4,7 @@ const qmatmul = @import("qmatmul.zig");
 const std = @import("std");
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
 const qmv2 = @import("../qmm/qmv2.zig");
 const qmv_cuda = @import("../qmm/qmv_cuda.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
@@ -328,6 +329,31 @@ fn expectDqRoute(mode: QuantMode, bits: u32, gs: u32) !void {
     defer _ = mlx.mlx_array_free(small);
     try mlx.check(mlx.mlx_array_eval(small));
     try testing.expectEqual(small_before, prefill_dq_gemm.prefill_dq_gemm_engaged);
+}
+
+test "affine prompt rows: the 64-row tile M1 runs gives each row the bits of the 32-row tile" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const dense = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 2048, 192 }, 2, .bfloat16, 0, 1, mlx.mlx_array{ .ctx = null } });
+    const x = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 1037, 192 }, 2, .bfloat16, 0, 1, mlx.mlx_array{ .ctx = null } });
+    for ([_]c_int{ 2, 3, 4, 5, 6, 8 }) |bits| {
+        var parts = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(parts);
+        try mlx.check(mlx.mlx_quantize(&parts, dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(bits), "affine", .{}, g.s));
+        var q: [3]mlx.mlx_array = undefined;
+        for (&q, 0..) |*a, i| {
+            a.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(a, parts, i));
+            a.* = try g.adopt(a.*);
+        }
+        const all = try g.qmm(x, q[0], q[1], q[2], 64, bits);
+        // Too few rows for the wide tile, too many for MLX's split-K kernel.
+        for ([_][2]c_int{ .{ 0, 256 }, .{ 256, 512 }, .{ 512, 768 }, .{ 768, 1037 } }) |r| {
+            const alone = try g.qmm(try g.sliceAxis(x, 0, r[0], r[1]), q[0], q[1], q[2], 64, bits);
+            try ops.expectBitEqual(try g.sliceAxis(all, 0, r[0], r[1]), alone);
+        }
+    }
 }
 
 test "qmatmulBits: prefill-width affine calls take the dequant+GEMM route (engaged + no worse than stock)" {

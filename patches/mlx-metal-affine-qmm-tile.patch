@@ -1,0 +1,72 @@
+diff --git a/mlx/backend/metal/kernels/quantized.h b/mlx/backend/metal/kernels/quantized.h
+index 4ff8657..7aa5fd4 100644
+--- a/mlx/backend/metal/kernels/quantized.h
++++ b/mlx/backend/metal/kernels/quantized.h
+@@ -1360,7 +1360,7 @@ METAL_FUNC void qmm_t_impl(
+   (void)lid;
+ 
+   constexpr int WM = 2;
+-  constexpr int WN = 2;
++  constexpr int WN = BM > BN ? 1 : 2; // a tall tile: 32 rows a simdgroup
+   constexpr int pack_factor = get_pack_factor<bits, 8>();
+   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+ 
+diff --git a/mlx/backend/metal/kernels/quantized.metal b/mlx/backend/metal/kernels/quantized.metal
+index d33f3dd..cbc886b 100644
+--- a/mlx/backend/metal/kernels/quantized.metal
++++ b/mlx/backend/metal/kernels/quantized.metal
+@@ -252,4 +252,23 @@
+ instantiate_quantized_all_groups(float)
+ instantiate_quantized_all_groups(float16_t)
+ instantiate_quantized_all_groups(bfloat16_t)
++
++// The tall tile qmm() picks for bf16 on M1
++#define instantiate_qmm_t_tall(group_size, bits) \
++  instantiate_kernel( \
++      "affine_qmm_t_bfloat16_t_gs_" #group_size "_b_" #bits "_hgs_0_alN_1_batch_0_bm_64_bn_32", \
++      affine_qmm_t, bfloat16_t, group_size, bits, false, 1, 0, 64, 32, 32)
++
++#define instantiate_qmm_t_tall_groups(bits) \
++  instantiate_qmm_t_tall(32, bits)          \
++  instantiate_qmm_t_tall(64, bits)          \
++  instantiate_qmm_t_tall(128, bits)
++
++instantiate_qmm_t_tall_groups(1)
++instantiate_qmm_t_tall_groups(2)
++instantiate_qmm_t_tall_groups(3)
++instantiate_qmm_t_tall_groups(4)
++instantiate_qmm_t_tall_groups(5)
++instantiate_qmm_t_tall_groups(6)
++instantiate_qmm_t_tall_groups(8)
+ // clang-format on
+diff --git a/mlx/backend/metal/quantized.cpp b/mlx/backend/metal/quantized.cpp
+index a648580..0bbf617 100644
+--- a/mlx/backend/metal/quantized.cpp
++++ b/mlx/backend/metal/quantized.cpp
+@@ -1415,6 +1415,17 @@ void qmm(
+     }
+   }
+ 
++  // M1 emulates bf16, so two simdgroups of 32 rows sharing each unpacked
++  // weight block win once the threadgroups fill the GPU. K is summed in the
++  // same order, so the bits are those of the 32 x 32 tile.
++  if (d.get_architecture_gen() == 13 && mode == "affine" && transpose &&
++      x.dtype() == bfloat16 && B == 1 && N % 32 == 0 &&
++      (M >= 256 || ceildiv(M, 32) % 2 == 0) &&
++      ceildiv(M, 64) * ceildiv(N, 32) >= 1024) {
++    bm = 64;
++    wn = 1;
++  }
++
+   MTL::Size group_dims(32, wn, wm);
+   MTL::Size grid_dims(ceildiv(N, bn), ceildiv(M, bm), B);
+ 
+@@ -1437,7 +1448,7 @@ void qmm(
+       "_bm_",
+       bm,
+       "_bn_",
+-      bm);
++      bn);
+   std::string template_def;
+   MTL::ComputePipelineState* kernel = get_quantized_kernel_wrapped(
+       d,
