@@ -6,6 +6,7 @@ const tokenizer_mod = @import("tokenizer.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const kv_quant_mod = @import("kv_quant.zig");
 const mtp_acceptance_mod = @import("mtp_acceptance.zig");
+const hy4_flash = @import("hy4_flash.zig");
 
 pub const HiddenAct = enum { gelu_approx, gelu, silu, relu_sq };
 
@@ -3477,6 +3478,15 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             .integer => |i| @intCast(i),
             else => 2,
         };
+    } else if (std.mem.eql(u8, model_type, "hy_v4_flash")) {
+        // Hy4.1-Flash (tencent/Hy4.1-flash): the config contract parses and
+        // validates, but there is no forward yet — refuse here rather than
+        // a missing-weight crash on a 440 GB trunk.
+        var hy4 = try hy4_flash.parseConfigFromJson(allocator, merged orelse content);
+        defer hy4.deinit(allocator);
+        try hy4.validate();
+        try hy4.validateEngramVocabTables(allocator);
+        return error.UnsupportedHy4FlashArch;
     } else {
         // Llama-family defaults (qwen3, llama, mistral, etc.)
         if (std.mem.eql(u8, model_type, "qwen3")) {
