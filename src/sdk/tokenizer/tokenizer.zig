@@ -839,12 +839,21 @@ pub const Tokenizer = struct {
         }
         try flushByteRun(allocator, &result, &pending);
 
-        // Replace ▁ (0xE2 0x96 0x81) with space
-        var output: std.ArrayList(u8) = .empty;
-        defer output.deinit(allocator);
-        try appendSentencePieceBytes(allocator, &output, result.items);
-        const start: usize = if (strip_leading_space and output.items.len > 0 and output.items[0] == ' ') 1 else 0;
-        return allocator.dupe(u8, output.items[start..]);
+        // Compact after joining tokens: a metaspace can span token boundaries.
+        const sep = "\xe2\x96\x81";
+        const raw = result.items;
+        var read: usize = if (!strip_leading_space) 0 else if (std.mem.startsWith(u8, raw, " ")) 1 else if (std.mem.startsWith(u8, raw, sep)) sep.len else 0;
+        var written: usize = 0;
+        while (std.mem.indexOfPos(u8, raw, read, sep)) |at| {
+            const len = at - read;
+            if (written != read) std.mem.copyForwards(u8, raw[written..][0..len], raw[read..at]);
+            raw[written + len] = ' ';
+            written += len + 1;
+            read = at + sep.len;
+        }
+        if (written != read) std.mem.copyForwards(u8, raw[written..], raw[read..]);
+        result.items.len = written + raw.len - read;
+        return result.toOwnedSlice(allocator);
     }
 
     // ── Byte-level BPE (GPT-2/Qwen3-style) ──
@@ -1436,6 +1445,29 @@ test "Tokenizer: byte-level 16-byte printable-ASCII encode and decode round-trip
     const raw_pass = try tok.decode(a, &.{ 1000, 1001 }, false);
     defer a.free(raw_pass);
     try testing.expectEqualStrings("\xe4\xb8\xad\xe6\x96\x87\xff\xfe", raw_pass);
+}
+
+test "SentencePiece batch decode compacts metaspace across token boundaries" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+    defer tok.deinit();
+    try tok.id_to_token.put(1, "\xe2\x96");
+    try tok.id_to_token.put(2, "\x81▁word▁");
+    try tok.id_to_token.put(3, "<0xE2>");
+    try tok.id_to_token.put(4, "<0x96>");
+    try tok.id_to_token.put(5, "<0x81>");
+    try tok.id_to_token.put(6, "end\xe2");
+
+    // One buffer for the concatenation; allow a final shrink if the allocator needs to move it.
+    var budget = std.testing.FailingAllocator.init(a, .{ .fail_index = 2 });
+    const out = try tok.decode(budget.allocator(), &.{ 1, 2, 6 }, true);
+    defer budget.allocator().free(out);
+    try std.testing.expectEqualStrings(" word end\xe2", out);
+
+    tok.byte_fallback_decode = true;
+    const fallback = try tok.decode(a, &.{ 3, 4, 99, 5, 1, 2, 6 }, false);
+    defer a.free(fallback);
+    try std.testing.expectEqualStrings("   word end\xe2", fallback);
 }
 
 test {
