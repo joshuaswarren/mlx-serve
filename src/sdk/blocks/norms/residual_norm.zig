@@ -25,8 +25,8 @@ pub var add_norm_max_rows: c_int = mamba2_decode.MAX_ROWS; // test seam
 ///   out = POST ? wp * rms(res, eps) : -,  out2 = POST2 ? wp2 * rms(res, eps) : -
 /// Every op rounds to T exactly where MLX's separate kernels do, and each
 /// reduction keeps MLX's `rms_single_row` geometry (ceil(AXIS/4) threads,
-/// four consecutive elements each, simd_sum, a zeroed partials plane, one
-/// simd_sum over it) so the tree is MLX's tree, not merely its total.
+/// four consecutive elements each, SIMD sums of partials padded with zeros)
+/// so the tree is MLX's tree, not merely its total.
 /// `metal::precise::rsqrt` as upstream.
 pub const RESIDUAL_NORM_HEADER = kernelSource("kernels/norms/residual_norm_header.metal");
 pub const RESIDUAL_NORM_SOURCE = kernelSource("kernels/norms/residual_norm.metal");
@@ -333,9 +333,7 @@ test "add_norm: plain and MoE-combine arms match the composed ops" {
 }
 
 test "fused residual norm chain is bit-identical to the composed ops in every stage combination" {
-    // Bar: pre-norm / scale / post-norm on and off in all eight combinations,
-    // aligned and ragged widths, rows 1 and 3, bf16 and f32, byte for byte
-    // against rms_norm -> add -> multiply -> rms_norm as separate MLX ops.
+    // Compare every nonempty stage combination to the composed MLX ops.
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
@@ -361,9 +359,9 @@ test "fused residual norm chain is bit-identical to the composed ops in every st
             return out;
         }
     }.f;
-    for ([_]c_int{ 512, 2050, 2560 }) |axis| {
+    for ([_]c_int{ 128, 129, 512, 2050, 2560, 4096 }) |axis| {
         for ([_]c_int{ 1, 3 }) |rows| {
-            for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+            for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
                 const sh = [_]c_int{ rows, axis };
                 const a = try rand(allocator, rnd, s, &sh, 6.0, 0.0, dt);
                 defer _ = mlx.mlx_array_free(a);
@@ -434,7 +432,7 @@ test "fused residual norm chain: two normed branches, combine norm and both post
     const EPS: f32 = 1e-6;
     const eps = mlx.mlx_array_new_float(EPS);
     defer _ = mlx.mlx_array_free(eps);
-    const axis: c_int = 2816;
+    const axis: c_int = 2817;
     const rows: c_int = 1;
     const sh = [_]c_int{ rows, axis };
     const wsh = [_]c_int{axis};

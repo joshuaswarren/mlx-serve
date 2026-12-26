@@ -1,12 +1,14 @@
 constexpr int NR = 4;              // RMS_N_READS
+constexpr int SIMDGROUPS = (AXIS + 32 * NR - 1) / (32 * NR);
 uint gid = thread_position_in_grid.y;
 uint lid = thread_position_in_threadgroup.x;
 uint sg = simdgroup_index_in_threadgroup;
 uint sl = thread_index_in_simdgroup;
-threadgroup float local_inv[1];
-threadgroup float local_sums[32];
-if (lid < 32) local_sums[lid] = 0;
-threadgroup_barrier(mem_flags::mem_threadgroup);
+// Each stage owns its partials: a later stage can write without waiting for all readers.
+threadgroup float sums1[SIMDGROUPS];
+threadgroup float sums2[SIMDGROUPS];
+threadgroup float sumsc[SIMDGROUPS];
+threadgroup float sumsr[SIMDGROUPS];
 size_t base = (size_t)gid * (size_t)AXIS + (size_t)lid * NR;
 float x1[NR];
 float x2[NR];
@@ -19,8 +21,8 @@ for (int i = 0; i < NR; i++) {
   acc1 += x1[i] * x1[i];
   acc2 += x2[i] * x2[i];
 }
-float inv1 = PRE1 ? msv_row_inv_rms(acc1, eps1, AXIS, local_sums, local_inv, sg, sl) : 0.0f;
-float inv2 = (B2 && PRE2) ? msv_row_inv_rms(acc2, eps2, AXIS, local_sums, local_inv, sg, sl) : 0.0f;
+float inv1 = PRE1 ? msv_row_inv_rms<SIMDGROUPS>(acc1, eps1, AXIS, sums1, sg, sl) : 0.0f;
+float inv2 = (B2 && PRE2) ? msv_row_inv_rms<SIMDGROUPS>(acc2, eps2, AXIS, sums2, sg, sl) : 0.0f;
 float xc[NR];
 float accc = 0;
 for (int i = 0; i < NR; i++) {
@@ -37,7 +39,7 @@ for (int i = 0; i < NR; i++) {
   }
   accc += xc[i] * xc[i];
 }
-float invc = PREC ? msv_row_inv_rms(accc, epsc, AXIS, local_sums, local_inv, sg, sl) : 0.0f;
+float invc = PREC ? msv_row_inv_rms<SIMDGROUPS>(accc, epsc, AXIS, sumsc, sg, sl) : 0.0f;
 float xr[NR];
 float accr = 0;
 for (int i = 0; i < NR; i++) {
@@ -54,7 +56,7 @@ for (int i = 0; i < NR; i++) {
   accr += xr[i] * xr[i];
 }
 if (POST || POST2) {
-  float invr = msv_row_inv_rms(accr, eps, AXIS, local_sums, local_inv, sg, sl);
+  float invr = msv_row_inv_rms<SIMDGROUPS>(accr, eps, AXIS, sumsr, sg, sl);
   for (int i = 0; i < NR; i++) {
     int idx = int(lid) * NR + i;
     if (idx < AXIS) {
