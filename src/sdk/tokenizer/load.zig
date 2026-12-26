@@ -653,6 +653,16 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
         .byte_fallback = if (model_obj.get("byte_fallback")) |v| v == .bool and v.bool else false,
         .ignore_merges = if (model_obj.get("ignore_merges")) |v| v == .bool and v.bool else false,
         .wordpiece_max_chars = if (model_obj.get("max_input_chars_per_word")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 100) else 100,
+        .wordpiece_byte_limits = if (tok_type == .wordpiece) limits: {
+            var initial: usize = 0;
+            var continuation: usize = 0;
+            var keys = vocab.keyIterator();
+            while (keys.next()) |key| {
+                initial = @max(initial, key.len);
+                if (std.mem.startsWith(u8, key.*, "##")) continuation = @max(continuation, key.len - 2);
+            }
+            break :limits .{ .initial = initial, .continuation = continuation };
+        } else .{},
         .fuse_unk = if (model_obj.get("fuse_unk")) |v| v == .bool and v.bool else false,
         .unk_id = if (model_obj.get("unk_token")) |v| (if (v == .string) vocab.get(v.string) else null) else null,
         .byte_fallback_decode = if (root.get("decoder")) |d| decoderHasByteFallback(d) else false,

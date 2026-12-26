@@ -365,6 +365,19 @@ test "WordPiece: a word past max_input_chars_per_word is one [UNK] (HF), never a
     try testing.expectEqualSlices(u32, &.{ 0, 0 }, past_cap);
 }
 
+test "WordPiece loaded vocabulary preserves greedy UTF-8 and added continuations" {
+    const a = testing.allocator;
+    const json =
+        \\{"model":{"type":"WordPiece","vocab":{"[UNK]":0,"a":1,"é":2,"##é":3,"##éé":4,"🙂":5}},
+        \\"added_tokens":[{"id":6,"content":"##ééé","special":false}]}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, json);
+    defer tok.deinit();
+    const ids = try tok.encode(a, "Aééééé🙂 é🙂 a🙂");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 1, 6, 4, 0, 2, 0, 1, 0 }, ids);
+}
+
 test "WordPiece encode handles punctuation splitting" {
     const allocator = testing.allocator;
 

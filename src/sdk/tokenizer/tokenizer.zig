@@ -168,8 +168,12 @@ pub const Tokenizer = struct {
     /// Tiktoken / Tekken rank-based BPE: adjacent symbols merge iff their concatenation is in `vocab`,
     /// ordered by ascending vocab token id (needs no `merge_ranks` table).
     rank_bpe: bool = false,
-    /// HF WordPiece `max_input_chars_per_word`: a longer word is one `[UNK]` (the greedy match is cubic in its length).
+    /// HF WordPiece `max_input_chars_per_word`: a longer word is one `[UNK]`.
     wordpiece_max_chars: usize = 100,
+    wordpiece_byte_limits: struct {
+        initial: usize = std.math.maxInt(usize),
+        continuation: usize = std.math.maxInt(usize),
+    } = .{},
     unk_id: ?u32 = null,
     /// tokenizer.json decoder carries `ByteFallback`: runs of `<0xNN>`
     /// tokens decode as the bytes they spell (U+FFFD per byte when the run
@@ -999,15 +1003,23 @@ pub const Tokenizer = struct {
             }
             var pos: usize = 0;
             while (pos < word.len) {
-                var end: usize = word.len;
+                const limit = if (pos == 0) self.wordpiece_byte_limits.initial else self.wordpiece_byte_limits.continuation;
+                var end = pos + @min(word.len - pos, limit);
+                // A limit in bytes can land in the middle of a UTF-8 character.
+                while (end > pos and end < word.len and (word[end] & 0xC0) == 0x80) end -= 1;
+
+                var continuation: []const u8 = &.{};
+                if (pos > 0 and end > pos) {
+                    candidate.clearRetainingCapacity();
+                    try candidate.appendSlice(allocator, "##");
+                    try candidate.appendSlice(allocator, word[pos..end]);
+                    continuation = candidate.items;
+                }
+
                 var found = false;
                 while (end > pos) {
-                    // Build candidate: "##substr" for continuations, "substr" for first piece
-                    candidate.clearRetainingCapacity();
-                    if (pos > 0) try candidate.appendSlice(allocator, "##");
-                    try candidate.appendSlice(allocator, word[pos..end]);
-
-                    if (self.vocab.get(candidate.items)) |id| {
+                    const key = if (pos == 0) word[0..end] else continuation[0 .. 2 + end - pos];
+                    if (self.vocab.get(key)) |id| {
                         try result.append(allocator, id);
                         pos = end;
                         found = true;
