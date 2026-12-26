@@ -23,6 +23,28 @@ const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
 const tickPriceable = @import("../spec/mtp_groups.zig").tickPriceable;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
 
+const TickInputs = struct {
+    live: [MAX_BATCH_GROUP]*Slot,
+    tokens: [MAX_BATCH_GROUP]u32,
+    ctxs: [MAX_BATCH_GROUP]*ForwardCtx,
+    rope_offsets: [MAX_BATCH_GROUP]u32,
+
+    fn gather(self: *TickInputs, n: usize) void {
+        for (self.live[0..n], self.tokens[0..n], self.ctxs[0..n]) |slot, *token, *ctx| {
+            const gen = &slot.legacy_gen.?;
+            token.* = gen.next_token_id;
+            ctx.* = &gen.ctx;
+        }
+    }
+
+    fn positions(self: *TickInputs, n: usize, use_gdn: bool) []const u32 {
+        for (self.live[0..n], self.rope_offsets[0..n]) |slot, *offset| {
+            offset.* = @intCast(if (use_gdn) slot.moe_seq_offset else slot.cache.step);
+        }
+        return self.rope_offsets[0..n];
+    }
+};
+
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var inner_err: ?anyerror = null;
     runBatchedDecodeTickInner(sch, active) catch |e| {
@@ -82,8 +104,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     // already-emitted token, corrupting any stream whose slot joined a
     // batch mid-generation (tests/test_batched_transition.sh). Slots that
     // finish during the drain are excluded from the batch.
-    const live = try allocator.alloc(*Slot, N);
-    defer allocator.free(live);
+    var inputs: TickInputs = undefined;
     var live_n: usize = 0;
     for (active) |slot| {
         const gen = if (slot.legacy_gen) |*g| g else {
@@ -139,25 +160,14 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
                 continue;
             }
         }
-        live[live_n] = slot;
+        inputs.live[live_n] = slot;
         live_n += 1;
     }
     if (live_n == 0) return;
-    const batch = live[0..live_n];
-
-    // Build inputs.
-    const next_tokens = try allocator.alloc(u32, live_n);
-    defer allocator.free(next_tokens);
-    const ctxs = try allocator.alloc(*ForwardCtx, live_n);
-    defer allocator.free(ctxs);
-    const rope_offsets = try allocator.alloc(u32, live_n);
-    defer allocator.free(rope_offsets);
-
-    for (batch, 0..) |slot, i| {
-        const gen = &slot.legacy_gen.?;
-        next_tokens[i] = gen.next_token_id;
-        ctxs[i] = &gen.ctx;
-    }
+    const batch = inputs.live[0..live_n];
+    inputs.gather(live_n);
+    const next_tokens = inputs.tokens[0..live_n];
+    const ctxs = inputs.ctxs[0..live_n];
 
     // Two batched kernels: the standard one, and the GatedDeltaNet twin for
     // hybrid trunks (qwen3_5 family). `batchedGdnReady` is the runtime half of
@@ -168,7 +178,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     // `moe_seq_offset` — `KVCache.step` only advances on layer 0, which is a
     // linear layer there, so it reads 0 forever and every batched token was
     // roped at position 0 (qwen3_5 batched diverged from serial at token 14).
-    for (batch, 0..) |slot, i| rope_offsets[i] = @intCast(if (use_gdn) slot.moe_seq_offset else slot.cache.step);
+    const rope_offsets = inputs.positions(live_n, use_gdn);
     if (xfm_ptr.supportsBatchedGdnDecode() and !use_gdn) {
         // A slot with no recurrent state yet cannot join the merge. Decode the
         // group serially this tick instead of skipping it — skipping advances
@@ -411,6 +421,33 @@ pub fn selectSameTickCommits(max_entries: u32, max_kv_bytes: u64, slot_bytes: []
         kept += 1;
         used_bytes +|= b;
     }
+}
+
+test "batched tick inputs keep survivor order and each trunk's position source" {
+    var slots: [2]Slot = undefined;
+    for (&slots, 0..) |*slot, i| {
+        slot.legacy_gen = @as(generate_mod.Generator, undefined);
+        slot.legacy_gen.?.next_token_id = @intCast(7 + i);
+        slot.cache.step = 30 + i;
+        slot.moe_seq_offset = 60 + i;
+    }
+
+    var inputs: TickInputs = undefined;
+    for (&inputs.live, 0..) |*row, i| row.* = &slots[1 - i % 2];
+    inputs.gather(MAX_BATCH_GROUP);
+    const gdn = inputs.positions(MAX_BATCH_GROUP, true);
+    for (inputs.tokens, inputs.ctxs, gdn, 0..) |token, ctx, pos, i| {
+        const src = 1 - i % 2;
+        try std.testing.expectEqual(@as(u32, @intCast(7 + src)), token);
+        try std.testing.expectEqual(&slots[src].legacy_gen.?.ctx, ctx);
+        try std.testing.expectEqual(@as(u32, @intCast(60 + src)), pos);
+    }
+
+    inputs.live[0] = &slots[0];
+    inputs.gather(1);
+    try std.testing.expectEqual(@as(u32, 7), inputs.tokens[0]);
+    try std.testing.expectEqual(&slots[0].legacy_gen.?.ctx, inputs.ctxs[0]);
+    try std.testing.expectEqualSlices(u32, &.{30}, inputs.positions(1, false));
 }
 
 test "selectSameTickCommits: sizes each slot individually so a large final finisher keeps smaller entries that fit" {
