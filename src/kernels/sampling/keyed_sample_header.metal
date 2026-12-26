@@ -9,3 +9,25 @@ inline float tf_uniform(ulong seed, uint pos, uint id) {
   x = tf_mix(x ^ ulong(id));
   return (float(uint(x >> 41)) + 0.5f) * (1.0f / 8388608.0f);
 }
+template <typename T>
+inline float4 tf_load4(const device T* p, uint v, float inv_t) {
+  return float4(((const device metal::vec<T, 4>*)p)[v]) * inv_t;
+}
+template <typename T>
+inline float4 tf_load4(const constant T* p, uint v, float inv_t) {
+  return float4(((const constant metal::vec<T, 4>*)p)[v]) * inv_t;
+}
+inline void tf_hist_add(threadgroup atomic_uint* hist, bool in, uint bin, uint lane) {
+  const uint mm = uint(metal::simd_vote::vote_t(metal::simd_ballot(in)));
+  if (mm == 0u) return;
+  const ushort fl = ushort(metal::ctz(mm));
+  const uint b0 = metal::simd_shuffle(bin, fl);
+  const uint m0 = uint(metal::simd_vote::vote_t(metal::simd_ballot(in && bin == b0)));
+  if (in) {
+    if (bin == b0) {
+      if (lane == fl) metal::atomic_fetch_add_explicit(&hist[b0], metal::popcount(m0), metal::memory_order_relaxed);
+    } else {
+      metal::atomic_fetch_add_explicit(&hist[bin], 1u, metal::memory_order_relaxed);
+    }
+  }
+}
