@@ -15,6 +15,7 @@ const slotHoldsForMemory = @import("admission/pending.zig").slotHoldsForMemory;
 const releasePromise = @import("admission/pending.zig").releasePromise;
 const AdmitCand = @import("admission/pending.zig").AdmitCand;
 const admitPendingTick = @import("admission/pending.zig").admitPendingTick;
+const takeAdmitted = @import("admission/pending.zig").takeAdmitted;
 const slotSingleFlight = @import("batching/verdict.zig").slotSingleFlight;
 const BUDGET_REVISE_WINDOW_NS = @import("cache/budget.zig").BUDGET_REVISE_WINDOW_NS;
 const reviseHotCacheBudgets = @import("cache/budget.zig").reviseHotCacheBudgets;
@@ -374,8 +375,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     }
     var ran = mode == .yield and drainSideQueues(sch);
     var to_prefill: [MAX_BATCH_ROWS]*Slot = undefined;
-    var n_prefill: usize = 0;
-    {
+    const n_prefill = admission: {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
         if (mode == .main) {
@@ -439,22 +439,12 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
                 n_admit = kept;
             } else n_admit = @min(n_admit, admit.cap);
         }
-        for (admit_idx[0..n_admit]) |idx| {
-            to_prefill[n_prefill] = sch.pending.items[idx];
-            _ = to_prefill[n_prefill].in_pass.fetchAdd(1, .acq_rel);
-            n_prefill += 1;
-        }
-        // Remove admitted entries in DESCENDING index order so the
-        // earlier (ascending) indices stay valid during removal.
-        var r = n_admit;
-        while (r > 0) {
-            r -= 1;
-            _ = sch.pending.orderedRemove(admit_idx[r]);
-        }
-        @memcpy(sch.prefilling[0..n_prefill], to_prefill[0..n_prefill]);
+        takeAdmitted(&sch.pending, admit_idx[0..n_admit], to_prefill[0..n_admit]);
+        @memcpy(sch.prefilling[0..n_admit], to_prefill[0..n_admit]);
         sch.prefilling_from = 0;
-        sch.n_prefilling = n_prefill;
-    }
+        sch.n_prefilling = n_admit;
+        break :admission n_admit;
+    };
 
     if (mode == .main) for (to_prefill[0..n_prefill]) |s| if (s.model.prefix_cache) |hc| reclaimSqueezedCache(sch, hc);
     if (sch.budget_revise_sw) |sw| {

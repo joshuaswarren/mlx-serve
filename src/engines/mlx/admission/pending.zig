@@ -79,7 +79,49 @@ pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out
     return n;
 }
 
+/// Move the selected slots into the prefill pass while the caller holds queue_mu.
+/// `indices` are ascending offsets into the original queue; `out` has the same length.
+pub fn takeAdmitted(pending: anytype, indices: []const usize, out: @TypeOf(pending.items)) void {
+    if (indices.len == 0) return;
+    for (indices, out) |idx, *dst| {
+        const slot = pending.items[idx];
+        _ = slot.in_pass.fetchAdd(1, .acq_rel);
+        dst.* = slot;
+    }
+    pending.orderedRemoveMany(indices);
+}
+
 // ── tests ──
+
+test "takeAdmitted pins selected slots and leaves interleaved held slots in queue order" {
+    const TestSlot = struct { in_pass: std.atomic.Value(u32) = .init(0) };
+    var slots: [6]TestSlot = @splat(.{});
+    var storage: [slots.len]*TestSlot = undefined;
+    for (&slots, &storage) |*slot, *p| p.* = slot;
+    var queue: std.ArrayList(*TestSlot) = .initBuffer(&storage);
+    queue.items.len = storage.len;
+
+    const A = AdmitCand{ .model = 0xA0, .exclusive = true };
+    const B = AdmitCand{ .model = 0xB0, .exclusive = false };
+    const candidates = [_]AdmitCand{ A, B, A, B, A, B };
+    var selected: [2]usize = undefined;
+    try testing.expectEqual(@as(usize, 2), admitPendingTick(&candidates, &.{A}, &selected));
+    try testing.expectEqualSlices(usize, &.{ 1, 3 }, &selected);
+
+    takeAdmitted(&queue, &.{}, &.{});
+    try testing.expectEqual(@as(usize, 6), queue.items.len);
+    var admitted: [2]*TestSlot = undefined;
+    takeAdmitted(&queue, &selected, &admitted);
+    try testing.expectEqualSlices(*TestSlot, &.{ &slots[1], &slots[3] }, &admitted);
+    try testing.expectEqualSlices(*TestSlot, &.{ &slots[0], &slots[2], &slots[4], &slots[5] }, queue.items);
+    for (&slots, 0..) |*slot, i| try testing.expectEqual(@as(u32, if (i == 1 or i == 3) 1 else 0), slot.in_pass.load(.acquire));
+
+    var rest: [4]*TestSlot = undefined;
+    takeAdmitted(&queue, &.{ 0, 1, 2, 3 }, &rest);
+    try testing.expectEqualSlices(*TestSlot, &.{ &slots[0], &slots[2], &slots[4], &slots[5] }, &rest);
+    try testing.expectEqual(@as(usize, 0), queue.items.len);
+    try testing.expectEqual(storage.len, queue.capacity);
+}
 
 test "admitPendingTick: per-slot exclusivity (qwen4 MTP slot) blocks only its own class" {
     const A: usize = 0xA0;
