@@ -1962,8 +1962,8 @@ const RouteKind = enum { pack, hist, scan, scatter, decode };
 const route_launches = [5]metal.Launch{
     .{ .name = "verify_route_pack", .inputs = &.{"ids"}, .outputs = &.{ "inverse", "sorted", "lhs" }, .source = vk.VERIFY_ROUTE_PACK_SOURCE, .tg_bytes = 320 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "prefill_route_hist", .inputs = &.{"ids"}, .outputs = &.{"counts"}, .source = vk.PREFILL_ROUTE_HIST_SOURCE, .tg_bytes = 1024 * 4, .m1 = 1024, .m2 = 1024 },
-    .{ .name = "prefill_route_scan", .inputs = &.{"counts"}, .outputs = &.{"offsets"}, .source = vk.PREFILL_ROUTE_SCAN_SOURCE, .tg_bytes = 1024 * 4, .m1 = 1024, .m2 = 1024 },
-    .{ .name = "prefill_route_scatter", .inputs = &.{ "ids", "offsets" }, .outputs = &.{ "inverse", "sorted", "lhs" }, .source = vk.PREFILL_ROUTE_SCATTER_SOURCE, .tg_bytes = 256 * 4, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "prefill_route_scan", .inputs = &.{"counts"}, .outputs = &.{"offsets"}, .source = vk.PREFILL_ROUTE_SCAN_SOURCE, .tg_bytes = (1024 / 32) * 4, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "prefill_route_scatter", .inputs = &.{ "ids", "offsets" }, .outputs = &.{ "inverse", "sorted", "lhs" }, .source = vk.PREFILL_ROUTE_SCATTER_SOURCE, .tg_bytes = 8 * 1024 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "decode_route", .inputs = &.{"ids"}, .outputs = &.{ "inverse", "sorted", "lhs", "tiles", "tile_count" }, .source = vk.DECODE_ROUTE_SOURCE, .tg_bytes = (17 * 256 + 9) * 4, .m1 = 1024, .m2 = 1024, .min_gen = 17 },
 };
 

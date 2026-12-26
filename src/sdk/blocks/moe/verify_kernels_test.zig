@@ -325,19 +325,26 @@ test "prefill route packing equals the stable argsort, its inverse and the row i
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x50A7);
-    for ([_]c_int{ 33, 1000, 8192 }) |tokens| for (0..3) |pattern| {
-        const count: usize = @intCast(tokens * 8);
+    for ([_]struct { tokens: c_int, k: c_int, experts: c_int }{
+        .{ .tokens = 33, .k = 8, .experts = 256 },
+        .{ .tokens = 1000, .k = 8, .experts = 256 },
+        .{ .tokens = 8192, .k = 8, .experts = 256 },
+        .{ .tokens = 257, .k = 10, .experts = 509 },
+        .{ .tokens = 513, .k = 10, .experts = 1024 },
+    }) |shape| for (0..3) |pattern| {
+        const experts: u32 = @intCast(shape.experts);
+        const count: usize = @intCast(shape.tokens * shape.k);
         const ids = try testing.allocator.alloc(u32, count);
         defer testing.allocator.free(ids);
         for (ids, 0..) |*id, i| id.* = switch (pattern) {
-            0 => prng.random().uintLessThan(u32, 256),
+            0 => prng.random().uintLessThan(u32, experts),
             // Skewed: a few hot experts, as real routing is.
-            1 => if (prng.random().boolean()) prng.random().uintLessThan(u32, 4) else prng.random().uintLessThan(u32, 256),
-            else => @intCast(255 - (i % 3)),
+            1 => if (prng.random().boolean()) prng.random().uintLessThan(u32, 4) else prng.random().uintLessThan(u32, experts),
+            else => experts - 1 - @as(u32, @intCast(i % 3)),
         };
         const input = mlx.mlx_array_new_data(ids.ptr, &.{@intCast(count)}, 1, .uint32);
         defer _ = mlx.mlx_array_free(input);
-        var got = (try moePrefillRoutePack(s, input, 8, 256)) orelse return error.RoutePackDeclined;
+        var got = (try moePrefillRoutePack(s, input, shape.k, shape.experts)) orelse return error.RoutePackDeclined;
         defer got.deinit();
         var order = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(order);
@@ -350,7 +357,7 @@ test "prefill route packing equals the stable argsort, its inverse and the row i
         try mlx.check(mlx.mlx_argsort_axis(&order, input, 0, s));
         try mlx.check(mlx.mlx_argsort_axis(&inverse, order, 0, s));
         try mlx.check(mlx.mlx_take_axis(&sorted, input, order, 0, s));
-        try mlx.check(mlx.mlx_floor_divide(&lhs, order, cachedScalarInt(8), s));
+        try mlx.check(mlx.mlx_floor_divide(&lhs, order, cachedScalarInt(shape.k), s));
         try testing.expect(try qsaArraysAllEqual(got.inverse, inverse, s));
         try testing.expect(try qsaArraysAllEqual(got.sorted, sorted, s));
         try testing.expect(try qsaArraysAllEqual(got.lhs, lhs, s));
