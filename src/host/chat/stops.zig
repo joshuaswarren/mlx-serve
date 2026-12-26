@@ -24,10 +24,16 @@ pub fn stopSequenceCut(text: []const u8, token_len: usize, stops: []const []cons
 fn stopPrefixTail(text: []const u8, fresh: usize, stops: []const []const u8) usize {
     var hold: usize = 0;
     for (stops) |stop| {
-        var n = @min(stop.len -| 1, fresh);
-        while (n > hold) : (n -= 1) {
-            if (std.mem.endsWith(u8, text, stop[0..n])) {
-                hold = n;
+        const max_len = @min(stop.len -| 1, fresh, text.len);
+        if (max_len <= hold) continue;
+        const tail = text[text.len - max_len ..];
+        // Visit only suffixes starting with the first stop byte, longest first.
+        const starts = tail[0 .. max_len - hold];
+        var from: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, starts, from, stop[0])) |i| : (from = i + 1) {
+            const suffix = tail[i..];
+            if (std.mem.eql(u8, suffix[1..], stop[1..suffix.len])) {
+                hold = suffix.len;
                 break;
             }
         }
@@ -169,6 +175,23 @@ pub fn visibleToolPreamble(content: []const u8) []const u8 {
 }
 
 // ── tests ──
+
+test "StopStream holds the longest proper stop prefix inside the fresh bytes" {
+    const cases = [_][]const u8{ "", "x", "ababa", "abaxaba", "\n\nUser", "text\n\nUs", "x\xe2\x82", "a\x00a" };
+    const stops = [_][]const u8{ "abaa", "\n\nUser:", "", "x", "aba", "\xe2\x82\xac!", "a\x00abc" };
+    for (cases) |text| {
+        for (0..text.len + 2) |fresh| {
+            var expected: usize = 0;
+            for (1..@min(text.len, fresh) + 1) |len| {
+                const suffix = text[text.len - len ..];
+                for (stops) |stop| {
+                    if (len < stop.len and std.mem.startsWith(u8, stop, suffix)) expected = len;
+                }
+            }
+            try std.testing.expectEqual(expected, stopPrefixTail(text, fresh, &stops));
+        }
+    }
+}
 
 test "StopStream: at every token split, a stream sends what the finished reply keeps" {
     const a = std.testing.allocator;
