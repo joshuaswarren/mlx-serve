@@ -13,6 +13,7 @@ const formatTimingsObject = @import("../format.zig").formatTimingsObject;
 const jsonEscape = @import("../format.zig").jsonEscape;
 const writeJsonString = @import("../../../sdk/util/json_text.zig").write;
 const sendResponsesEvent = @import("events.zig").sendResponsesEvent;
+const sendAnthropicEvent = @import("server_root").http_routes.anthropic_api.sendAnthropicEvent;
 
 pub fn renderResponsesToolsEcho(allocator: std.mem.Allocator, tools_val: ?std.json.Value) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
@@ -386,12 +387,13 @@ fn writeResponsesDeltaPayload(
     output_index: u32,
     comptime mid_fields: []const u8,
     delta_text: []const u8,
+    sequence_number: u64,
 ) std.Io.Writer.Error!void {
     try w.writeAll("{\"type\":\"" ++ event_type ++ "\",\"item_id\":");
     try writeJsonString(w, item_id);
     try w.print(",\"output_index\":{d}" ++ mid_fields ++ ",\"delta\":", .{output_index});
     try writeJsonString(w, delta_text);
-    try w.writeByte('}');
+    try w.print(",\"sequence_number\":{d}}}", .{sequence_number});
 }
 
 fn sendResponsesDeltaEvent(
@@ -408,8 +410,9 @@ fn sendResponsesDeltaEvent(
     var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
     var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
     defer out.deinit();
-    writeResponsesDeltaPayload(&out.writer, event_type, item_id, output_index, mid_fields, delta_text) catch return error.OutOfMemory;
-    try sendResponsesEvent(allocator, stream, seq, event_type, out.written());
+    writeResponsesDeltaPayload(&out.writer, event_type, item_id, output_index, mid_fields, delta_text, seq.*) catch return error.OutOfMemory;
+    seq.* += 1;
+    try sendAnthropicEvent(stream, event_type, out.written());
 }
 
 /// Emit output_item.added (type=reasoning) + reasoning_summary_part.added.
@@ -830,7 +833,7 @@ test "Responses SSE start and delta emitters: zero heap allocations on normal to
         try testing.expectEqualStrings(want, raw);
     }
 
-    // 2. Payload > 4 KiB triggers heap fallback cleanly in both delta formatter and sendResponsesEvent.
+    // 2. An oversized delta uses one fallback buffer, not a second allocation for the sequence field.
     {
         var big: [5000]u8 = @splat('C');
         big[0] = '"';
@@ -840,12 +843,15 @@ test "Responses SSE start and delta emitters: zero heap allocations on normal to
         defer a.free(esc_big);
 
         var seq: u64 = 20;
+        var fallback = testing.FailingAllocator.init(a, .{ .fail_index = 1 });
         const raw = try capture(a, struct {
             fn run(conn: *Conn, al: std.mem.Allocator, s: *u64, payload: []const u8) !void {
                 try emitResponsesMessageDelta(al, conn, s, 1, "msg_1", payload);
             }
-        }.run, .{ a, &seq, &big });
+        }.run, .{ fallback.allocator(), &seq, &big });
         defer a.free(raw);
+        try testing.expectEqual(@as(usize, 1), fallback.allocations);
+        try testing.expectEqual(@as(u64, 21), seq);
         const want = try std.fmt.allocPrint(a,
             \\event: response.output_text.delta
             \\data: {{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":{s},"sequence_number":20}}
