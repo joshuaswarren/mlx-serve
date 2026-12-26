@@ -168,17 +168,27 @@ fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64)
     return readBody(allocator, stream, &head, limit_ms);
 }
 
+const head_end_marker = "\r\n\r\n";
+
+fn scanHeadEnd(bytes: []const u8, from: *usize) ?usize {
+    if (std.mem.indexOfPos(u8, bytes, from.*, head_end_marker)) |end| return end;
+    // Only a delimiter crossing the next read can start in the bytes just scanned.
+    from.* = bytes.len -| (head_end_marker.len - 1);
+    return null;
+}
+
 /// False when no complete head arrived in time.
 pub fn readHead(stream: *Conn, head: *RequestHead, limit_ms: i64) !bool {
     const head_deadline = nowMsMonotonic(stream.io) + limit_ms;
+    var scan_from: usize = 0;
     while (head.len < head.buf.len) {
         if (!stream.awaitReadable(head_deadline - nowMsMonotonic(stream.io))) return false;
         const n = try stream.read(head.buf[head.len..]);
         if (n == 0) break;
         head.len += n;
 
-        if (std.mem.indexOf(u8, head.buf[0..head.len], "\r\n\r\n")) |he| {
-            head.end = he + 4;
+        if (scanHeadEnd(head.buf[0..head.len], &scan_from)) |he| {
+            head.end = he + head_end_marker.len;
             head.header_read_ms = nowMsMonotonic(stream.io);
             head.content_length = findContentLength(head.buf[0..he]) orelse 0;
             return true;
@@ -373,6 +383,23 @@ pub fn findHeaderValue(headers: []const u8, comptime name_lower: []const u8) ?[]
 // ── API-key auth helpers (used only when --api-key / g_api_key is set) ──
 
 // ── tests ──
+
+test "request head scan finds the first delimiter across every read boundary" {
+    const head = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 10";
+    const request = head ++ head_end_marker ++ "body\r\n\r\nxx";
+    for (0..head.len + head_end_marker.len) |split| {
+        var from: usize = 0;
+        try testing.expectEqual(@as(?usize, null), scanHeadEnd(request[0..split], &from));
+        try testing.expectEqual(@as(?usize, head.len), scanHeadEnd(request, &from));
+    }
+
+    var from: usize = 0;
+    for (1..head.len + head_end_marker.len) |len| {
+        try testing.expectEqual(@as(?usize, null), scanHeadEnd(request[0..len], &from));
+        try testing.expectEqual(len -| (head_end_marker.len - 1), from);
+    }
+    try testing.expectEqual(@as(?usize, head.len), scanHeadEnd(request, &from));
+}
 
 pub const ReadOverResult = struct { body: ?[]const u8, reply: []const u8 };
 
