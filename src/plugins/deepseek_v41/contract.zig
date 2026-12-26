@@ -4383,7 +4383,7 @@ const hc_stage_x_ins: []const [*:0]const u8 = &.{ "x", "y", "spost", "scomb", "c
 const gate_l = launch("dsv41_gate", &.{ "x", "w" }, &.{"logits"}, v41.GATE_SOURCE, "", 0, 1024, false);
 const dense_l = launch("dsv41_dense_f32x", &.{ "x", "w" }, &.{"out"}, v41.DENSE_F32X_SOURCE, "", 0, 928, false);
 const route_l = launch("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, v41.ROUTE_SOURCE, "", 4 * (1024 + 32 + 32 + TOPK), 1024, false);
-const topk_l = launch("dsv41_topk", &.{"x"}, &.{"out"}, v41.TOPK_SOURCE, v41.TOPK_HEADER, 4 * (256 + 2 + TopK.TG / 32), 1024, false);
+const topk_l = launch("dsv41_topk", &.{"x"}, &.{"out"}, v41.TOPK_SOURCE, v41.TOPK_HEADER, 4 * (2048 + 2 + 512 + 512 + 512 + 3 + 2 * (TopK.TG / 32)), 1024, false);
 const split_l = launch("dsv41_hc_split", &.{ "z", "eps" }, &.{ "pre", "post", "comb" }, v41.HC_SPLIT_SOURCE, "", 0, 1024, false);
 const mix_l = launch("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "", 4 * (4 * 6 + 4) * 32, 1024, true);
 const mix_nax_l = metal.Launch{ .name = "dsv41_hc_mix_nax", .inputs = mix_l.inputs, .outputs = mix_l.outputs, .source = hcf.mix_nax_source, .header = v41.MPP_HEADER, .tg_bytes = 4 * 16 * (MIX + 1) * (hcf.mix_nax_threads / 32), .offline = false, .min_gen = 17 };
