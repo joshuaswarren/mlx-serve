@@ -1033,10 +1033,7 @@ test "tekkenPreTokenize: RTL 3-digit grouping and no English contraction suffix"
     const a = std.testing.allocator;
     const tekkenPreTokenize = @import("pretokenize.zig").tekkenPreTokenize;
     var words: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (words.items) |w| a.free(w);
-        words.deinit(a);
-    }
+    defer words.deinit(a);
     try tekkenPreTokenize(a, "don't 1234 12345 123456", &words);
     const want = [_][]const u8{ "don", "'t", " ", "1", "234", " ", "12", "345", " ", "123", "456" };
     try std.testing.expectEqual(want.len, words.items.len);

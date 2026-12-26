@@ -496,10 +496,7 @@ fn expectPreTokens(allocator: std.mem.Allocator, input: []const u8, expected: []
 
 fn expectPreTokensL3(allocator: std.mem.Allocator, input: []const u8, expected: []const []const u8) !void {
     var words: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (words.items) |w| allocator.free(w);
-        words.deinit(allocator);
-    }
+    defer words.deinit(allocator);
     try llama3PreTokenize(allocator, input, false, &words);
     if (words.items.len != expected.len) {
         std.debug.print("\n  llama3 pre-tokenize on {s}: got {d} words, expected {d}\n", .{
@@ -518,10 +515,7 @@ fn expectPreTokensL3(allocator: std.mem.Allocator, input: []const u8, expected: 
 
 fn expectPreTokensG(allocator: std.mem.Allocator, input: []const u8, digit_group: u8, expected: []const []const u8) !void {
     var words: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (words.items) |w| allocator.free(w);
-        words.deinit(allocator);
-    }
+    defer words.deinit(allocator);
     try gpt2PreTokenize(allocator, input, digit_group, &words);
     if (words.items.len != expected.len) {
         std.debug.print("\n  pre-tokenize on {s}: got {d} words, expected {d}\n", .{
@@ -609,17 +603,13 @@ test "Flint's pre-tokenizer: the cased grammar over isolated digit and CJK runs,
     try testing.expectEqual(PretokStyle.cased, style);
     try testing.expect(runs.digits and runs.cjk);
     var words: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (words.items) |w| testing.allocator.free(w);
-        words.deinit(testing.allocator);
-    }
+    defer words.deinit(testing.allocator);
     try isolatedRunsPreTokenize(testing.allocator, "Python's server can't 12345 你好世界 x.indexOf(UserDefaults)\n//! DON'T", style, digitGroupFromPreTokenizer(parsed.value), runs, &words);
     const want = [_][]const u8{ "Python's", " server", " can't", " ", "123", "45", " ", "你好世界", " x", ".index", "Of", "(User", "Defaults", ")\n", "//!", " DON'T" };
     try testing.expectEqual(want.len, words.items.len);
     for (want, words.items) |w, got| try testing.expectEqualStrings(w, got);
     // A format character (U+200B) is neither punctuation nor symbol: no branch takes it, and HF
     // keeps the unmatched character whole as its own piece (fixture fuzz_049).
-    for (words.items) |w| testing.allocator.free(w);
     words.clearRetainingCapacity();
     try isolatedRunsPreTokenize(testing.allocator, "  \u{2028}\u{2003}\u{200b}(don't:}?]Z\u{2028}\u{1680}:\u{2003}", style, 3, runs, &words);
     const fuzz = [_][]const u8{ "  \u{2028}", "\u{2003}", "\u{200b}", "(don't", ":}?]", "Z", "\u{2028}", "\u{1680}", ":", "\u{2003}" };
@@ -633,7 +623,6 @@ test "Flint's pre-tokenizer: the cased grammar over isolated digit and CJK runs,
         .{ .in = "a\u{200b}\u{200b}", .want = &.{ "a", "\u{200b}\u{200b}" } },
     };
     for (gaps) |g| {
-        for (words.items) |w| testing.allocator.free(w);
         words.clearRetainingCapacity();
         try isolatedRunsPreTokenize(testing.allocator, g.in, style, 3, runs, &words);
         try testing.expectEqual(g.want.len, words.items.len);
@@ -802,10 +791,7 @@ test "pre-tokenize: DeepSeek's digit and CJK Splits run first, so a whitespace r
     };
     for (cases) |c| {
         var words: std.ArrayList([]const u8) = .empty;
-        defer {
-            for (words.items) |w| a.free(w);
-            words.deinit(a);
-        }
+        defer words.deinit(a);
         try isolatedRunsPreTokenize(a, c[0], .gpt2, 3, runs, &words);
         try testing.expectEqual(c[1].len, words.items.len);
         for (c[1], words.items) |want, got| try testing.expectEqualStrings(want, got);

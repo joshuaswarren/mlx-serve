@@ -850,12 +850,8 @@ pub const Tokenizer = struct {
     // ── Byte-level BPE (GPT-2/Qwen3-style) ──
 
     fn encodeByteLevel(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
-        // Pre-tokenize using GPT-2 regex pattern (hand-coded state machine)
         var words = std.ArrayList([]const u8).empty;
-        defer {
-            for (words.items) |w| allocator.free(w);
-            words.deinit(allocator);
-        }
+        defer words.deinit(allocator);
         try isolatedRunsPreTokenize(allocator, text, self.pretok_style, self.digit_group, self.isolated_runs, &words);
 
         // For each word: map bytes to unicode chars, then BPE merge, then look up vocab
