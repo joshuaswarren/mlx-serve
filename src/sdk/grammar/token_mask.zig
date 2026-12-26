@@ -57,6 +57,9 @@ pub const TokenBytes = struct {
     /// `by_first_multi[b]` slice `second_off[b][c]..second_off[b][c + 1]` is the
     /// run of multi-byte tokens with second byte `c` inside bucket `b`.
     second_off: [256][SECOND_BYTES + 1]u32,
+    /// Only populated buckets need speculative byte advances in the grammar.
+    first_candidates: grammar_mod.ByteMask,
+    second_candidates: [256]grammar_mod.ByteMask,
     /// Probe-able tokens legal anywhere in a JSON string body: no quote,
     /// backslash or control byte, stored in a SoA layout with precomputed byte lengths.
     string_plain: std.MultiArrayList(PlainToken).Slice,
@@ -76,6 +79,8 @@ pub const TokenBytes = struct {
             .by_first_single = @splat(&.{}),
             .by_first_multi = @splat(.empty),
             .second_off = @splat(@splat(0)),
+            .first_candidates = .empty(),
+            .second_candidates = @splat(.empty()),
             .string_plain = .empty,
             .max_plain_len = 0,
             .string_other = .empty,
@@ -105,12 +110,14 @@ pub const TokenBytes = struct {
         }
         const total_probe_len = std.math.cast(u32, total_probe_bytes) orelse return error.OutOfMemory;
 
-        for (&self.second_off) |*offs| {
+        for (&self.second_off, &self.second_candidates, single_counts, 0..) |*offs, *seconds, singles, b| {
             var acc: u32 = 0;
-            for (offs[1..]) |*slot| {
+            for (offs[1..], 0..) |*slot, c| {
+                if (slot.* != 0) seconds.add(@intCast(c));
                 acc += slot.*;
                 slot.* = acc;
             }
+            if (singles != 0 or acc != 0) self.first_candidates.add(@intCast(b));
         }
 
         const probe_buf = try a.alloc(u8, total_probe_len);
@@ -331,7 +338,7 @@ pub fn buildMask(
         // and then only if its second byte is legal in the state the first
         // byte leaves behind. Single-byte tokens are decided by the first
         // level alone.
-        const first = try grammar.allowedBytes();
+        const first = try grammar.allowedBytesAmong(token_bytes.first_candidates);
         for (0..256) |b| {
             if (!first.contains(@intCast(b))) continue;
             const singles = token_bytes.by_first_single[b];
@@ -341,7 +348,7 @@ pub fn buildMask(
             if (multi.len == 0) continue;
             try grammar.restoreFrom(snap);
             _ = try grammar.acceptByteFast(@intCast(b));
-            const second = try grammar.allowedBytes();
+            const second = try grammar.allowedBytesAmong(token_bytes.second_candidates[b]);
             const ids = multi.items(.id);
             const offs = multi.items(.off);
             const lens = multi.items(.len);
@@ -599,6 +606,42 @@ test "buildMask: the fast path agrees with the full walk at every byte of a docu
     try testing.expect(g.isComplete());
 }
 
+test "buildMask: sparse vocabulary agrees with a full walk through escape and Unicode states" {
+    const a = testing.allocator;
+    var schema = try parseSchema(a,
+        \\{"type":"object","properties":{"a":{"type":"string","maxLength":16}},"required":["a"]}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(a, &schema);
+    defer g.deinit();
+
+    const vocab = [_]?[]const u8{
+        "{",   "\"a\"", "\":",   ":",      "\"\\", "\\u", "\\q", "00", "e9",
+        "é",
+        "ê",
+        "日本",
+        "\"}", "}",     "\xffx", "\"\xff", "",     null,
+    };
+    const eos = vocab.len - 1;
+    var tb = try TokenBytes.init(std.heap.ArenaAllocator.init(a), &vocab, @intCast(eos));
+    defer tb.deinit();
+
+    var fast: [vocab.len]bool = undefined;
+    var brute: [fast.len]bool = undefined;
+    const doc = "{\"a\":\"\\u00e9日本\"}";
+    for (0..doc.len + 1) |i| {
+        const result = try buildMask(&g, &tb, &fast);
+        try bruteMask(&g, &tb, &brute);
+        try testing.expectEqualSlices(bool, &brute, &fast);
+        var count: u32 = 0;
+        for (brute) |ok| count += @intFromBool(ok);
+        try testing.expectEqual(count, result.allowed);
+        if (i < doc.len) try testing.expect(try g.acceptByte(doc[i]));
+    }
+    try testing.expect(g.isComplete());
+    try testing.expect(fast[eos]);
+}
+
 test "buildMask: a step walks only tokens that can start in the current state" {
     var schema = try parseSchema(testing.allocator,
         \\{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}
@@ -650,8 +693,10 @@ test "TokenBytes SoA layout and bounded/unbounded/edge-bucket parity with bruteM
         for (0..256) |b| {
             const multi = tb.by_first_multi[b];
             const offs = tb.second_off[b];
+            try testing.expectEqual(tb.by_first_single[b].len != 0 or multi.len != 0, tb.first_candidates.contains(@intCast(b)));
             try testing.expectEqual(@as(u32, @intCast(multi.len)), offs[SECOND_BYTES]);
             for (0..SECOND_BYTES) |c| {
+                try testing.expectEqual(offs[c] != offs[c + 1], tb.second_candidates[b].contains(@intCast(c)));
                 for (multi.items(.id)[offs[c]..offs[c + 1]], multi.items(.off)[offs[c]..offs[c + 1]], multi.items(.len)[offs[c]..offs[c + 1]]) |id, off, len| {
                     try testing.expectEqual(cursor, off);
                     try testing.expectEqualSlices(u8, tb.bytes[id].?, tb.probe_bytes[off..][0..len]);
