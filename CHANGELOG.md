@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The app offers the symmetric 8-bit KV cache**, in Settings ▸ KV cache quantization and in a model's own settings (`--kv-quant sym8gs16`): it stays closer to the uncompressed cache than 8-bit does, for about 6% more cache memory (#2082).
+
 - **Hands-free voice chat waits as long as you ask before sending your turn**: Settings ▸ Voice & Transcribe ▸ Voice chat silence, 0.5 to 5 s (default 1.1) (#2086).
 
 - **Qwen3-Embedding and bge packs loaded from the Hugging Face cache are recognised as embedding models**: from a `snapshots/<commit>` folder they were listed as chat models and embedded with mean pooling instead of their own (#2090).
@@ -23,6 +25,8 @@
 - **Loading a model while a request to another one ends is safe again**: the other model could be unloaded to make room before its ended request was cleaned up, and the cleanup then read freed memory.
 
 - **A full prefix cache keeps answers again** for models that own their cache (DeepSeek-V4.1, outside plugins): a finished answer and a prompt now make room by age.
+
+- **Ablation profiles can hold a row per layer**: a version 2 profile gives each layer its own write and read direction, and `sites` picks which writes to ablate (DeepSeek-V4.1, on one Mac and a tensor split).
 
 - **A model can run an ablation from its settings**: `model-settings.json` takes `"ablation": {"profile", "strength", "prefix_cache"}` for requests that name none, and a strength now goes up to 30.
 
