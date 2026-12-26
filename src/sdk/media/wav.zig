@@ -256,21 +256,20 @@ pub fn resampleSinc(a: std.mem.Allocator, x: []const f32, orig_sr: u32, new_sr: 
         }
     }
     const len = x.len;
-    const lp = len + 2 * width + orig;
-    const J = (lp - K) / orig + 1;
     const n_out: usize = (new * len + orig - 1) / orig;
     const out = try a.alloc(f32, n_out);
-    for (0..J) |j| {
-        for (0..new) |i| {
-            const o = j * new + i;
-            if (o >= n_out) break;
+    for (0..len / orig + 1) |j| {
+        // All phases in this group use the same non-padding input window.
+        const start = j * orig;
+        const first = width -| start;
+        const end = @min(K, width + len - start);
+        const samples = x[start + first - width ..][0 .. end - first];
+        const phases = out[j * new ..];
+        for (phases[0..@min(new, phases.len)], 0..) |*sample, i| {
+            const taps = kernel[i * K + first ..][0..samples.len];
             var acc: f64 = 0;
-            for (0..K) |k| {
-                const p = j * orig + k; // index into the padded signal
-                if (p < width or p >= width + len) continue;
-                acc += @as(f64, x[p - width]) * @as(f64, kernel[i * K + k]);
-            }
-            out[o] = @floatCast(acc);
+            for (samples, taps) |s, tap| acc += @as(f64, s) * @as(f64, tap);
+            sample.* = @floatCast(acc);
         }
     }
     return out;
@@ -431,6 +430,19 @@ test "resampleLinear 2:1 on a stereo ramp keeps every other frame" {
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), out[1], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), out[2], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 12.0), out[3], 1e-6);
+}
+
+test "resampleSinc keeps the padded edges and partial final phase group" {
+    const a = std.testing.allocator;
+    const pcm = [_]f32{ 1, -0.25, 0, 0.125, -0.75, 0.5, 0, 0.25, -0.5, 0.375, 0.625, -0.125, 0.75, -1, 0, 0, 0.5, 0.25, -0.125 };
+    const expected = [_]f32{
+        0.55063432, -0.04150109, -0.13094813, -0.20350806, 0.37577128, -0.26402754, 0.26003939,
+        0.41043779, 0.10703889,  -0.51830751, 0.19894694,  0.36590984, -0.05520957,
+    };
+    const out = try resampleSinc(a, &pcm, 24000, 16000);
+    defer a.free(out);
+    try std.testing.expectEqual(expected.len, out.len);
+    for (out, expected) |got, want| try std.testing.expectApproxEqAbs(want, got, 1e-7);
 }
 
 test "resampleLinear same-rate is a copy" {
