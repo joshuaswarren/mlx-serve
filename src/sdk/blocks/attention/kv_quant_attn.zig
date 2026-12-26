@@ -591,7 +591,7 @@ fn getQkvVerifyKernel() !mlx.mlx_fast_metal_kernel {
         in_vec,
         out_vec,
         QKV_VERIFY_KERNEL_SOURCE,
-        "",
+        "#include <metal_simdgroup_matrix>\n",
         false, // K/V are cache VIEWS — see getQkvDecKernel.
         false,
     );
@@ -628,6 +628,16 @@ pub fn qkvVerifyForced() bool {
 pub fn qkvVerifyKernelEnabled() bool {
     if (qkv_ver_override) |v| return v;
     return qkvVerifyKernelEnabledFrom(verifyQmmNaxAvailable());
+}
+
+pub fn qkvVerifyMmaFits(gqa: c_int, tq: c_int, dk: c_int, dv: c_int, gs: c_int) bool {
+    return qkvDecMmaFits(gqa * tq, dk, dv, gs);
+}
+
+pub fn qkvVerifyMmaTgBytes(gqa: c_int, tq: c_int, dk: c_int, dv: c_int) c_int {
+    const nrt: c_int = @divTrunc(gqa * tq + 7, 8);
+    const rows: c_int = @max(nrt * 8 * dk, nrt * 8 * dv);
+    return rows * 4;
 }
 
 /// Threadgroup budget for the verify kernel: scores only (q is device-read).
@@ -721,8 +731,9 @@ pub fn qkvAttnVerifyKernel(
     if (vsc_sh[3] != @divExact(dv, @as(c_int, @intCast(view.group_size)))) return null;
 
     const kernel = getQkvVerifyKernel() catch return null;
-    const block = qkvVerifyBlockFor(gqa, t_q) orelse return null;
-    const nblk: c_int = @divTrunc(t_k + block - 1, block);
+    const use_mma = qkvVerifyMmaFits(gqa, t_q, dk, dv, @intCast(view.group_size));
+    const block: c_int = if (use_mma) 0 else (qkvVerifyBlockFor(gqa, t_q) orelse return null);
+    const nblk: c_int = if (use_mma) qkvDecMmaSplits(t_k) else @divTrunc(t_k + block - 1, block);
 
     const slot: usize = @intCast(t_q);
     const key = QkvVerCfgKey{
@@ -783,7 +794,14 @@ pub fn qkvAttnVerifyKernel(
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, qkv_ver_cfgs[slot].?, s));
-    const o_t = try qkvMergePartials(s, outputs_vec, qdt, null);
+    const o_t = if (use_mma) blk: {
+        var parts: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+        defer for (parts) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (&parts, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, outputs_vec, i));
+        break :blk try qkvMergeFused(s, parts[0], parts[1], parts[2], qdt);
+    } else try qkvMergePartials(s, outputs_vec, qdt, null);
     defer _ = mlx.mlx_array_free(o_t);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);

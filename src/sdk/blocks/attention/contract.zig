@@ -1814,6 +1814,7 @@ fn qkvLaunch(comptime kind: QkvKind, comptime tg: u32, comptime m: u32, comptime
             .inputs = &.{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "scl", "tk" },
             .outputs = &.{ "m_out", "l_out", "o_out" },
             .source = kvq.QKV_VERIFY_KERNEL_SOURCE,
+            .header = "#include <metal_simdgroup_matrix>\n",
             .contiguous = false,
             .tg_bytes = tg,
             .m1 = m,
@@ -1893,6 +1894,8 @@ const Qkv = struct {
             },
             .verify => {
                 if (tq < 2 or c.gqa * tq > QKV_NT) return null;
+                if (kvq.qkvVerifyMmaFits(cInt(c.gqa), cInt(tq), cInt(c.dk), cInt(c.dk), cInt(c.gs)))
+                    return .{ shape.rows * c.gqa * tq, @intCast(kvq.qkvDecMmaSplits(cInt(tk))) };
                 const b = qkvVerifyBlock(c.gqa * tq) orelse return null;
                 return .{ shape.rows * c.gqa * tq, (tk + b - 1) / b };
             },
@@ -1911,7 +1914,15 @@ const Qkv = struct {
                 const ns: usize = @intCast(kvq.qkvDecMmaSplits(cInt(self.shape.k)));
                 break :blk 4 * (((self.shape.k + ns * 4 - 1) / (ns * 4) + 7) / 8 * 8);
             },
-            .verify => qkvVerifyBlock(self.cfg.gqa * tq).?,
+            .verify => blk: {
+                const c = self.cfg;
+                if (kvq.qkvVerifyMmaFits(cInt(c.gqa), cInt(tq), cInt(c.dk), cInt(c.dk), cInt(c.gs))) {
+                    const ns: usize = @intCast(kvq.qkvDecMmaSplits(cInt(self.shape.k)));
+                    const ks: usize = if (c.gqa * tq > 8) 2 else 4;
+                    break :blk ks * (((self.shape.k + ns * ks - 1) / (ns * ks) + 7) / 8 * 8);
+                }
+                break :blk qkvVerifyBlock(c.gqa * tq).?;
+            },
             .mpp => MPP_PAGE,
         };
     }
@@ -1948,7 +1959,8 @@ const Qkv = struct {
             .mma => g.int("HAS_MASK", @intFromBool(c.mask)),
             .verify => {
                 g.int("TQ", shape.n);
-                g.int("BLOCK", self.block(shape.n));
+                const use_mma = kvq.qkvVerifyMmaFits(cInt(c.gqa), cInt(shape.n), cInt(c.dk), cInt(c.dk), cInt(c.gs));
+                g.int("BLOCK", if (use_mma) 0 else self.block(shape.n));
             },
             .mpp => {
                 g.int("TQ", shape.n);
@@ -2182,7 +2194,8 @@ const Qkv = struct {
             l = try g.reshape(try g.slice(try g.transpose(l, &.{ 0, 2, 1 }), &.{ 0, 0, 0 }, &.{ hkv, mr, ns }), &.{ hkv * mr, ns });
             o = try g.reshape(try g.slice(try g.transpose(o, &.{ 0, 2, 1, 3 }), &.{ 0, 0, 0, 0 }, &.{ hkv, mr, ns, d }), &.{ hkv * mr, ns, d });
         }
-        const out = try g.adopt(if (c.kind == .mma) try kvq.qkvMergeFused(st, m, l, o, c.dt) else try kvq.qkvMergeArrays(st, m, l, o, c.dt));
+        const use_fused = c.kind == .mma or (c.kind == .verify and kvq.qkvVerifyMmaFits(cInt(c.gqa), tq, d, d, cInt(c.gs)));
+        const out = try g.adopt(if (use_fused) try kvq.qkvMergeFused(st, m, l, o, c.dt) else try kvq.qkvMergeArrays(st, m, l, o, c.dt));
         return self.rig.bytesOf(&.{try g.reshape(out, &.{ 1, hq, tq, d })});
     }
 
@@ -2224,7 +2237,10 @@ fn qkvTg(comptime c: QkvCfg, comptime tq: usize) u32 {
     return switch (c.kind) {
         .dec => c.gqa * c.dk * 4 + c.gqa * qkvDecBlock(c.gqa, c.dk).? * 4 + QKV_NT * 4 + 8 * c.gqa,
         .mma => @intCast(kvq.qkvDecMmaTgBytes(cInt(c.gqa), cInt(c.dk), cInt(c.dk))),
-        .verify => c.gqa * tq * qkvVerifyBlock(c.gqa * tq).? * 4 + QKV_NT * 4 + 8 * c.gqa * tq,
+        .verify => if (kvq.qkvVerifyMmaFits(cInt(c.gqa), cInt(tq), cInt(c.dk), cInt(c.dk), cInt(c.gs)))
+            @intCast(kvq.qkvVerifyMmaTgBytes(cInt(c.gqa), cInt(tq), cInt(c.dk), cInt(c.dk)))
+        else
+            c.gqa * tq * qkvVerifyBlock(c.gqa * tq).? * 4 + QKV_NT * 4 + 8 * c.gqa * tq,
         // tile [32 * D] T, scores and probs [MPAD * 32] f32, rmax / rsum / pscale [MPAD] f32.
         .mpp => MPP_PAGE * c.dk * 2 + 2 * ((c.gqa * tq + 7) / 8 * 8) * MPP_PAGE * 4 + 3 * ((c.gqa * tq + 7) / 8 * 8) * 4,
     };
@@ -2263,9 +2279,9 @@ const qkv_mma_4_256_l = qkvLaunch(.mma, qkvTg(qkv_mma_4_256, 1), QKV_NT, &.{});
 const qkv_mma_8_256_l = qkvLaunch(.mma, qkvTg(qkv_mma_8_256, 1), QKV_NT, &.{});
 const qkv_mma_4_128_l = qkvLaunch(.mma, qkvTg(qkv_mma_4_128, 1), QKV_NT, &.{});
 const qkv_mma_8_128m_l = qkvLaunch(.mma, qkvTg(qkv_mma_8_128m, 1), QKV_NT, &.{});
-const qkv_ver_4_256_l = qkvLaunch(.verify, qkvTg(qkv_ver_4_256, 2), 576, &.{});
-const qkv_ver_8_256_l = qkvLaunch(.verify, qkvTg(qkv_ver_8_256, 2), 640, &.{});
-const qkv_ver_128_l = qkvLaunch(.verify, qkvTg(qkv_ver_8_128, 3), 640, &.{.{ .n = 2, .m1 = 832, .m2 = 832 }});
+const qkv_ver_4_256_l = qkvLaunch(.verify, qkvTg(qkv_ver_4_256, 2), QKV_NT, &.{});
+const qkv_ver_8_256_l = qkvLaunch(.verify, qkvTg(qkv_ver_8_256, 2), QKV_NT, &.{});
+const qkv_ver_128_l = qkvLaunch(.verify, qkvTg(qkv_ver_8_128, 3), QKV_NT, &.{});
 const qkv_mpp_l = qkvLaunch(.mpp, qkvTg(qkv_mpp_8, 8), 0, &.{});
 
 /// --kv-quant 4 / 8 on qwen3_5's full layers (24 q / 4 kv, hd 256) and a Llama-class hd 128 (32 / 8; masked: a
@@ -3763,6 +3779,7 @@ fn qkvSym8Launch(comptime kind: QkvKind, comptime tg: u32, comptime m: u32) meta
             .inputs = &.{ "q", "kq", "ksc", "vq", "vsc", "scl", "tk" },
             .outputs = &.{ "m_out", "l_out", "o_out" },
             .source = kvq_sym8.QKV_VERIFY_SYM8_KERNEL_SOURCE,
+            .header = "#include <metal_simdgroup_matrix>\n",
             .contiguous = false,
             .tg_bytes = tg,
             .m1 = m,
@@ -3839,6 +3856,8 @@ const QkvSym8 = struct {
             },
             .verify => {
                 if (tq < 2 or c.gqa * tq > QKV_NT) return null;
+                if (kvq.qkvVerifyMmaFits(cInt(c.gqa), cInt(tq), cInt(c.dk), cInt(c.dk), cInt(c.gs)))
+                    return .{ shape.rows * c.gqa * tq, @intCast(kvq.qkvDecMmaSplits(cInt(tk))) };
                 const b = qkvVerifyBlock(c.gqa * tq) orelse return null;
                 return .{ shape.rows * c.gqa * tq, (tk + b - 1) / b };
             },
@@ -3856,7 +3875,15 @@ const QkvSym8 = struct {
                 const ns: usize = @intCast(kvq.qkvDecMmaSplits(cInt(self.shape.k)));
                 break :blk 4 * (((self.shape.k + ns * 4 - 1) / (ns * 4) + 7) / 8 * 8);
             },
-            .verify => qkvVerifyBlock(self.cfg.gqa * tq).?,
+            .verify => blk: {
+                const c = self.cfg;
+                if (kvq.qkvVerifyMmaFits(cInt(c.gqa), cInt(tq), cInt(c.dk), cInt(c.dk), cInt(c.gs))) {
+                    const ns: usize = @intCast(kvq.qkvDecMmaSplits(cInt(self.shape.k)));
+                    const ks: usize = if (c.gqa * tq > 8) 2 else 4;
+                    break :blk ks * (((self.shape.k + ns * ks - 1) / (ns * ks) + 7) / 8 * 8);
+                }
+                break :blk qkvVerifyBlock(c.gqa * tq).?;
+            },
             .mpp => MPP_PAGE,
         };
     }
@@ -3903,7 +3930,8 @@ const QkvSym8 = struct {
             .mma => g.int("HAS_MASK", maskCode(c.mask)),
             .verify => {
                 g.int("TQ", shape.n);
-                g.int("BLOCK", self.block(shape.n));
+                const use_mma = kvq.qkvVerifyMmaFits(cInt(c.gqa), cInt(shape.n), cInt(c.dk), cInt(c.dk), cInt(c.gs));
+                g.int("BLOCK", if (use_mma) 0 else self.block(shape.n));
             },
             .mpp => {
                 g.int("TQ", shape.n);
@@ -4153,7 +4181,8 @@ const QkvSym8 = struct {
             l = try g.reshape(try g.slice(try g.transpose(l, &.{ 0, 2, 1 }), &.{ 0, 0, 0 }, &.{ hkv, mr, ns }), &.{ hkv * mr, ns });
             o = try g.reshape(try g.slice(try g.transpose(o, &.{ 0, 2, 1, 3 }), &.{ 0, 0, 0, 0 }, &.{ hkv, mr, ns, d }), &.{ hkv * mr, ns, d });
         }
-        const out = try g.adopt(if (c.kind == .mma) try kvq.qkvMergeFused(st, m, l, o, c.dt) else try kvq.qkvMergeArrays(st, m, l, o, c.dt));
+        const use_fused = c.kind == .mma or (c.kind == .verify and kvq.qkvVerifyMmaFits(cInt(c.gqa), tq, d, d, cInt(c.gs)));
+        const out = try g.adopt(if (use_fused) try kvq.qkvMergeFused(st, m, l, o, c.dt) else try kvq.qkvMergeArrays(st, m, l, o, c.dt));
         return self.rig.bytesOf(&.{try g.reshape(out, &.{ 1, hq, tq, d })});
     }
 
@@ -4182,7 +4211,10 @@ fn qkvSym8Tg(comptime c: QkvSym8Cfg, comptime tq: usize) u32 {
     return switch (c.kind) {
         .dec => c.gqa * c.dk * 4 + c.gqa * qkvSym8DecBlock(c.gqa, c.dk).? * 4 + QKV_NT * 4 + 8 * c.gqa,
         .mma => @intCast(kvq.qkvDecMmaTgBytes(cInt(c.gqa), cInt(c.dk), cInt(c.dk))),
-        .verify => c.gqa * tq * qkvVerifyBlock(c.gqa * tq).? * 4 + QKV_NT * 4 + 8 * c.gqa * tq,
+        .verify => if (kvq.qkvVerifyMmaFits(cInt(c.gqa), cInt(tq), cInt(c.dk), cInt(c.dk), cInt(c.gs)))
+            @intCast(kvq.qkvVerifyMmaTgBytes(cInt(c.gqa), cInt(tq), cInt(c.dk), cInt(c.dk)))
+        else
+            c.gqa * tq * qkvVerifyBlock(c.gqa * tq).? * 4 + QKV_NT * 4 + 8 * c.gqa * tq,
         // tile [32 * D] T + single sp [MPAD * 32] f32 + rmax/rsum/pscale [MPAD] f32.
         .mpp => MPP_PAGE * c.dk * 2 + ((c.gqa * tq + 7) / 8 * 8) * MPP_PAGE * 4 + 3 * ((c.gqa * tq + 7) / 8 * 8) * 4,
     };
@@ -4220,8 +4252,8 @@ const qkv_s8_dec_128_l = qkvSym8Launch(.dec, qkvSym8Tg(qkv_s8_dec_128_am, 1), 10
 const qkv_s8_mma_256_g8_l = qkvSym8Launch(.mma, qkvSym8Tg(qkv_s8_mma_256_g8, 1), QKV_NT);
 const qkv_s8_mma_256_g12_l = qkvSym8Launch(.mma, qkvSym8Tg(qkv_s8_mma_256_g12, 1), QKV_NT);
 const qkv_s8_mma_128_l = qkvSym8Launch(.mma, qkvSym8Tg(qkv_s8_mma_128_am, 1), QKV_NT);
-const qkv_s8_ver_256_l = qkvSym8Launch(.verify, qkvSym8Tg(qkv_s8_ver_256_g6, 2), 576);
-const qkv_s8_ver_128_l = qkvSym8Launch(.verify, qkvSym8Tg(qkv_s8_ver_128_g4, 3), 576);
+const qkv_s8_ver_256_l = qkvSym8Launch(.verify, qkvSym8Tg(qkv_s8_ver_256_g6, 2), QKV_NT);
+const qkv_s8_ver_128_l = qkvSym8Launch(.verify, qkvSym8Tg(qkv_s8_ver_128_g4, 3), QKV_NT);
 const qkv_s8_mpp_l = qkvSym8Launch(.mpp, qkvSym8Tg(qkv_s8_mpp_256_g8, 8), 0);
 
 const qkv_sym8_registrations = .{
