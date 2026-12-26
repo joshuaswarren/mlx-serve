@@ -218,6 +218,7 @@ pub const Tokenizer = struct {
     pub const SpecialIndex = struct {
         cands: []Cand,
         start: [257]u32,
+        sole_lead: ?u8,
         /// The same specials (none empty) in byte order: a prefix's specials are one run, narrowed a byte at a time.
         lex: []Cand,
 
@@ -259,12 +260,25 @@ pub const Tokenizer = struct {
                     return std.mem.order(u8, a.bytes, b.bytes) == .lt;
                 }
             }.lessThan);
-            return .{ .cands = cands, .start = start, .lex = lex };
+            const sole_lead = if (n > 0 and n == cands.len and lex[0].bytes[0] == lex[n - 1].bytes[0])
+                lex[0].bytes[0]
+            else
+                null;
+            return .{ .cands = cands, .start = start, .sole_lead = sole_lead, .lex = lex };
         }
 
         pub fn deinit(self: *SpecialIndex, allocator: std.mem.Allocator) void {
             allocator.free(self.cands);
             allocator.free(self.lex);
+        }
+
+        /// When all specials share a lead byte, skip ordinary text in one byte search.
+        fn nextProbe(self: *const SpecialIndex, text: []const u8, pos: usize) ?usize {
+            if (pos == text.len or self.cands.len == 0) return null;
+            if (self.sole_lead) |lead| {
+                if (text[pos] != lead) return std.mem.indexOfScalarPos(u8, text, pos + 1, lead);
+            }
+            return pos;
         }
 
         /// The longest special `text` (non-empty) starts with, or null. A short bucket is scanned longest first;
@@ -438,15 +452,15 @@ pub const Tokenizer = struct {
             return result.toOwnedSlice(allocator);
         }
 
-        // Special-token splitter: specials bucketed by first byte (`SpecialIndex`, built once at load), one
-        // left-to-right pass; earliest occurrence wins, longest special at the same position.
+        // Earliest special wins, longest at the same position.
         var local_index: ?SpecialIndex = null;
         defer if (local_index) |*x| x.deinit(allocator);
         const index = try self.specialIndex(allocator, &local_index);
 
         var pos: usize = 0;
         var seg_start: usize = 0;
-        while (pos < text.len) {
+        while (index.nextProbe(text, pos)) |at| {
+            pos = at;
             const matched = index.longestAt(text[pos..]);
             if (matched) |m| {
                 if (pos > seg_start) {
@@ -510,7 +524,8 @@ pub const Tokenizer = struct {
         errdefer out.deinit(allocator);
         var copied: usize = 0;
         var pos: usize = 0;
-        scan: while (pos < text.len) {
+        scan: while (index.nextProbe(text, pos)) |at| {
+            pos = at;
             for (index.candidates(text[pos])) |c| {
                 if (!std.mem.startsWith(u8, text[pos..], c.bytes)) continue;
                 const marked = (c.id != 0 and std.mem.indexOfScalar(u32, marks.ids, c.id) != null) or
@@ -541,7 +556,7 @@ pub const Tokenizer = struct {
         errdefer out.deinit(allocator);
         for (text) |byte| {
             out.appendAssumeCapacity(byte);
-            const tail = out.items[out.items.len -| CONTROL_START.len ..];
+            const tail = out.items[out.items.len -| CONTROL_START.len..];
             if (std.mem.eql(u8, tail, CONTROL_START) or std.mem.eql(u8, tail, CONTROL_END)) out.shrinkRetainingCapacity(out.items.len - CONTROL_START.len);
         }
         if (out.items.len == text.len) {
@@ -711,13 +726,13 @@ pub const Tokenizer = struct {
         var map = std.AutoHashMap(u32, []const u8).init(self.allocator);
         errdefer map.deinit();
         const pairs = [_][2][]const u8{
-            .{ "<ifm|think>", "<think>" },              .{ "</ifm|think>", "</think>" },
-            .{ "<ifm|think_fast>", "<think>" },         .{ "</ifm|think_fast>", "</think>" },
-            .{ "<ifm|think_faster>", "<think>" },       .{ "</ifm|think_faster>", "</think>" },
-            .{ "<ifm|tool_calls>", "<tool_calls>" },    .{ "</ifm|tool_calls>", "</tool_calls>" },
-            .{ "<ifm|tool_call>", "<tool_call>" },      .{ "</ifm|tool_call>", "</tool_call>" },
-            .{ "<ifm|arg_key>", "<arg_key>" },          .{ "</ifm|arg_key>", "</arg_key>" },
-            .{ "<ifm|arg_value>", "<arg_value>" },      .{ "</ifm|arg_value>", "</arg_value>" },
+            .{ "<ifm|think>", "<think>" },           .{ "</ifm|think>", "</think>" },
+            .{ "<ifm|think_fast>", "<think>" },      .{ "</ifm|think_fast>", "</think>" },
+            .{ "<ifm|think_faster>", "<think>" },    .{ "</ifm|think_faster>", "</think>" },
+            .{ "<ifm|tool_calls>", "<tool_calls>" }, .{ "</ifm|tool_calls>", "</tool_calls>" },
+            .{ "<ifm|tool_call>", "<tool_call>" },   .{ "</ifm|tool_call>", "</tool_call>" },
+            .{ "<ifm|arg_key>", "<arg_key>" },       .{ "</ifm|arg_key>", "</arg_key>" },
+            .{ "<ifm|arg_value>", "<arg_value>" },   .{ "</ifm|arg_value>", "</arg_value>" },
         };
         for (pairs) |pair| {
             if (self.special_tokens.get(pair[0])) |id| map.put(id, pair[1]) catch return false;
@@ -1229,6 +1244,37 @@ pub const Tokenizer = struct {
         try ids.append(allocator, unk);
     }
 };
+
+test "SpecialIndex skips only positions that cannot start a special" {
+    const a = std.testing.allocator;
+    var specials = std.StringHashMap(u32).init(a);
+    defer specials.deinit();
+    const plain = "plain text plain text plain text plain text plain text plain text plain text ";
+    const text = plain ++ "<short><shorter>語<partial";
+    const start = plain.len;
+
+    var empty = try Tokenizer.SpecialIndex.init(a, &specials);
+    defer empty.deinit(a);
+    try std.testing.expectEqual(null, empty.nextProbe(text, 0));
+
+    try specials.put("<short>", 1);
+    try specials.put("<shorter>", 2);
+    try specials.put("<short", 3);
+    var single = try Tokenizer.SpecialIndex.init(a, &specials);
+    defer single.deinit(a);
+    try std.testing.expectEqual(start, single.nextProbe(text, 0).?);
+    try std.testing.expectEqual(@as(u32, 1), single.longestAt(text[start..]).?.id);
+    try std.testing.expectEqual(start + "<short>".len, single.nextProbe(text, start + 1).?);
+    try std.testing.expectEqual(null, single.nextProbe(text, text.len));
+    try std.testing.expectEqual(null, single.nextProbe("no opener", 0));
+
+    try specials.put("語", 4);
+    var multi = try Tokenizer.SpecialIndex.init(a, &specials);
+    defer multi.deinit(a);
+    const second_lead = start + "<short><shorter>".len;
+    try std.testing.expectEqual(second_lead, multi.nextProbe(text, second_lead).?);
+    try std.testing.expectEqual(@as(u32, 4), multi.longestAt(text[second_lead..]).?.id);
+}
 
 test "Tokenizer.decodeAppend matches decode bit-for-bit across all tokenizer types with zero steady-state allocations" {
     const testing = std.testing;
