@@ -58,6 +58,7 @@ pub const types = [_][]const u8{
     "glm5_next",
     "glm5_next_text",
     "bailing_hybrid",
+    "bailing_moe_v3_vl",
     "mistral_large5",
     "pixtral",
     "nemochonk",
@@ -78,5 +79,5 @@ pub fn serves(model_type: []const u8) bool {
 }
 
 test "served: the listed types only" {
-    try std.testing.expect(serves("llama") and serves("qwen2") and serves("laguna") and serves("gemma4") and serves("gemma3_text") and !serves(""));
+    try std.testing.expect(serves("llama") and serves("qwen2") and serves("laguna") and serves("gemma4") and serves("gemma3_text") and serves("bailing_moe_v3_vl") and !serves(""));
 }
