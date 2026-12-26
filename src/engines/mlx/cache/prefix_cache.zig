@@ -113,7 +113,8 @@ pub const Respelled = struct { ids: []u32, media: []MediaSpan, mrope: ?[]i32 };
 /// special token, which never respells; a media item (`media`, the prompt's) moves with the run it sits in.
 /// `mrope` is the prompt's flat `[3 x len]` position table, if it has one; its decode delta still holds.
 pub fn respell(allocator: std.mem.Allocator, entry: []const u32, prompt: []const u32, media: []const MediaSpan, mrope: ?[]const i32, spelling: anytype) !?Respelled {
-    var i = std.mem.indexOfDiff(u32, entry, prompt) orelse return null;
+    var i = token_scan.commonPrefixLen(u32, entry, prompt);
+    if (i == entry.len and i == prompt.len) return null;
     var span = sameBytes(entry[i..], prompt[i..], spelling) orelse return null;
     var out: std.ArrayList(u32) = .empty;
     errdefer out.deinit(allocator);
@@ -130,7 +131,8 @@ pub fn respell(allocator: std.mem.Allocator, entry: []const u32, prompt: []const
         try from.appendNTimes(allocator, @intCast(j), span[0]);
         i += span[0];
         j += span[1];
-        const k = std.mem.indexOfDiff(u32, entry[i..], prompt[j..]) orelse break;
+        const k = token_scan.commonPrefixLen(u32, entry[i..], prompt[j..]);
+        if (k == entry.len - i and k == prompt.len - j) break;
         try copyRun(allocator, &out, &from, prompt, j, k, media, moved);
         i += k;
         j += k;
@@ -2379,7 +2381,8 @@ pub const HotPrefixCache = struct {
         for (self.entries.items) |*e| {
             if (e.checked_out_by != null or e.module != null or e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
-            const shared = std.mem.indexOfDiff(u32, e.tokens, prompt_ids) orelse return null;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens, prompt_ids);
+            if (shared == e.tokens.len and shared == prompt_ids.len) return null;
             if (mediaSharedBound(e.media, media) < shared) continue;
             if (shared > best_shared) {
                 best = e;
@@ -2978,7 +2981,7 @@ pub const HotPrefixCache = struct {
             reused = reused or rung;
             if (m.prefix_key != variantKey(prefix_key, binding.variant) or !ModuleBinding.same(m.binding, binding)) continue;
             if (e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config) or e.media.len != eff_media.len) continue;
-            resident_shared = @max(resident_shared, std.mem.indexOfDiff(u32, e.tokens, ids) orelse @min(e.tokens.len, ids.len));
+            resident_shared = @max(resident_shared, token_scan.commonPrefixLen(u32, e.tokens, ids));
         }
         if (tail_from == 0 and eff_media.len == 0) {
             const served = self.arcTakeServed(cache_key, variantKey(prefix_key, binding.variant), has_tools, ids);
@@ -3825,7 +3828,7 @@ pub const HotPrefixCache = struct {
         for (self.entries.items) |*e| {
             if (e.module != null or e.cache_key != cache_key or e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config)) continue;
             if (e.media.len != eff_media.len) continue;
-            const shared = std.mem.indexOfDiff(u32, e.tokens, eff_tokens) orelse @min(e.tokens.len, eff_tokens.len);
+            const shared = token_scan.commonPrefixLen(u32, e.tokens, eff_tokens);
             if (arcReuse(shared, e.tokens.len)) reused_resident = true;
             resident_shared = @max(resident_shared, shared);
         }
@@ -4487,7 +4490,7 @@ pub const HotPrefixCache = struct {
     fn nativeSupersedes(newer: *const Entry, older: *const Entry, chunk: usize) bool {
         if (newer == older or newer.module != null or newer.has_tools != older.has_tools) return false;
         if (newer.last_used < older.last_used or newer.tokens.len < older.tokens.len) return false;
-        const shared = std.mem.indexOfDiff(u32, newer.tokens, older.tokens) orelse older.tokens.len;
+        const shared = token_scan.commonPrefixLen(u32, newer.tokens, older.tokens);
         return shared + chunk > older.tokens.len;
     }
 

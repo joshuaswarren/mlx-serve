@@ -65,6 +65,38 @@ test "lastSite: the latest site below the bound, across lane boundaries and the 
     try std.testing.expectEqual(@as(?usize, null), lastSite(&hay, 67, &.{ 0, 1, 9 }));
 }
 
+test "commonPrefixLen: the same index the scalar diff walk's callers take" {
+    // Bar: `std.mem.findDiff(a, b) orelse min(len)` — what every converted scan
+    // used to compute — agrees on equal, prefix-strict, tail-differing and
+    // diverging slices, u32 records and the llama sequence scan's i32.
+    var prng = std.Random.DefaultPrng.init(7);
+    const rng = prng.random();
+    var a: [300]u32 = undefined;
+    var b: [300]u32 = undefined;
+    for (&a) |*t| t.* = rng.int(u32);
+    const lens = [_]usize{ 0, 1, 15, 16, 17, 100, 300 };
+    for (lens) |la| for (lens) |lb| {
+        b = a;
+        const x = a[0..la];
+        const y = b[0..lb];
+        try std.testing.expectEqual(std.mem.findDiff(u32, x, y) orelse @min(la, lb), commonPrefixLen(u32, x, y));
+        for ([_]usize{ 0, @min(la, lb) / 2, @min(la, lb) -| 1 }) |diff| {
+            if (diff >= @min(la, lb)) continue;
+            b[diff] +%= 1;
+            try std.testing.expectEqual(std.mem.findDiff(u32, x, y) orelse @min(la, lb), commonPrefixLen(u32, x, y));
+            b[diff] -%= 1;
+        }
+    };
+    var ai: [40]i32 = undefined;
+    var bi: [40]i32 = undefined;
+    for (&ai) |*t| t.* = rng.int(i32);
+    bi = ai;
+    bi[20] +%= 1;
+    try std.testing.expectEqual(@as(usize, 20), commonPrefixLen(i32, &ai, &bi));
+    bi = ai;
+    try std.testing.expectEqual(std.mem.findDiff(i32, &ai, &bi) orelse 40, commonPrefixLen(i32, &ai, &bi));
+}
+
 test "commonPrefixLen: the first differing index, across lane boundaries, the scalar tail and unequal lengths" {
     // Bar: the index a scalar walk stops at, for every split point and length.
     var a: [70]u32 = undefined;
@@ -79,4 +111,90 @@ test "commonPrefixLen: the first differing index, across lane boundaries, the sc
         while (want < @min(x.len, y.len) and x[want] == y[want]) want += 1;
         try std.testing.expectEqual(want, commonPrefixLen(u32, x, y));
     };
+}
+
+//   PREFIX_SCAN_UBENCH=1 zig build test -Doptimize=ReleaseFast -Dtest-filter="prefix scans"
+
+const env = @import("../../env.zig");
+const io_util = @import("io_util.zig");
+
+fn scanScalar(entries: []const u32, E: usize, stride: usize, len: usize, prompt: []const u32) usize {
+    var sum: usize = 0;
+    for (0..E) |k| sum +%= std.mem.findDiff(u32, entries[k * stride ..][0..len], prompt[0..len]) orelse len;
+    return sum;
+}
+
+fn scanLanes(entries: []const u32, E: usize, stride: usize, len: usize, prompt: []const u32) usize {
+    var sum: usize = 0;
+    for (0..E) |k| sum +%= commonPrefixLen(u32, entries[k * stride ..][0..len], prompt[0..len]);
+    return sum;
+}
+
+// The scan shape the prefix cache runs per request and per save: E records
+// sharing a long prefix with the turn's tokens, walked to the first difference.
+test "prefix scans: scalar diff walk vs the 16-lane comparator (PREFIX_SCAN_UBENCH=1)" {
+    if (env.get(.PREFIX_SCAN_UBENCH) == null) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = std.testing.allocator;
+    const E = 64;
+    const STRIDE = 32768;
+    const ROUNDS = 8;
+    const shapes = [_]struct { len: usize, shared: usize }{
+        .{ .len = 512, .shared = 480 }, // a claim/adopt prompt vs a resident sequence
+        .{ .len = 8192, .shared = 8000 }, // a mid-length hot-cache record
+        .{ .len = 32768, .shared = 32000 }, // a long conversation's record
+    };
+    var prng = std.Random.DefaultPrng.init(3);
+    const rng = prng.random();
+    const prompt = try a.alloc(u32, STRIDE);
+    defer a.free(prompt);
+    const entries = try a.alloc(u32, E * STRIDE);
+    defer a.free(entries);
+    for (prompt) |*t| t.* = rng.int(u32);
+    for (0..E) |k| {
+        @memcpy(entries[k * STRIDE ..][0..STRIDE], prompt);
+        for (entries[k * STRIDE ..][0..STRIDE]) |*t| t.* = rng.int(u32);
+    }
+    for (shapes) |shape| {
+        // every record shares `shape.shared` tokens with the prompt, then diverges
+        for (0..E) |k| {
+            @memcpy(entries[k * STRIDE ..][0..shape.shared], prompt[0..shape.shared]);
+            entries[k * STRIDE + shape.shared] = prompt[shape.shared] +% 1;
+        }
+        var scalar: [ROUNDS]u64 = undefined;
+        var lanes_t: [ROUNDS]u64 = undefined;
+        for (0..ROUNDS) |r| {
+            var sw = io_util.Stopwatch.init(io);
+            var s: usize = 0;
+            var v: usize = 0;
+            if (r % 2 == 0) {
+                s = scanScalar(entries, E, STRIDE, shape.len, prompt);
+                scalar[r] = sw.read();
+                sw.reset();
+                v = scanLanes(entries, E, STRIDE, shape.len, prompt);
+                lanes_t[r] = sw.read();
+            } else {
+                v = scanLanes(entries, E, STRIDE, shape.len, prompt);
+                lanes_t[r] = sw.read();
+                sw.reset();
+                s = scanScalar(entries, E, STRIDE, shape.len, prompt);
+                scalar[r] = sw.read();
+            }
+            try std.testing.expectEqual(s, v);
+            std.mem.doNotOptimizeAway(&s);
+            std.mem.doNotOptimizeAway(&v);
+        }
+        std.mem.sort(u64, &scalar, {}, std.sort.asc(u64));
+        std.mem.sort(u64, &lanes_t, {}, std.sort.asc(u64));
+        const mebs = @as(f64, @floatFromInt(E * shape.len * @sizeOf(u32))) / (1 << 20);
+        std.debug.print("[prefix-scan] len {d:>6} shared {d:>6}: scalar {d:>8.1} us ({d:>5.0} MB/s) | lanes {d:>8.1} us ({d:>5.0} MB/s) | {d:.2}x\n", .{
+            shape.len,
+            shape.shared,
+            @as(f64, @floatFromInt(scalar[ROUNDS / 2])) / 1e3,
+            mebs / (@as(f64, @floatFromInt(scalar[ROUNDS / 2])) / 1e9),
+            @as(f64, @floatFromInt(lanes_t[ROUNDS / 2])) / 1e3,
+            mebs / (@as(f64, @floatFromInt(lanes_t[ROUNDS / 2])) / 1e9),
+            @as(f64, @floatFromInt(scalar[ROUNDS / 2])) / @as(f64, @floatFromInt(lanes_t[ROUNDS / 2])),
+        });
+    }
 }

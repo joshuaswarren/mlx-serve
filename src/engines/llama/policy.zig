@@ -1,6 +1,7 @@
 //! Which sequence a llama.cpp prompt claims, and how many drafts an MTP round takes.
 
 const std = @import("std");
+const token_scan = @import("../../sdk/util/token_scan.zig");
 
 /// Chat templates open every prompt with a fixed prologue (system header, BOS,
 /// role markers: Gemma 12 tokens, Qwen 8, Llama 4). A shared prefix this short
@@ -17,7 +18,7 @@ pub fn pickSeq(seqs: anytype, prompt: []const i32) ?usize {
     var lru: ?usize = null;
     for (seqs, 0..) |*seq, i| {
         if (seq.busy) continue;
-        const shared = std.mem.indexOfDiff(i32, seq.resident.items, prompt) orelse prompt.len;
+        const shared = token_scan.commonPrefixLen(i32, seq.resident.items, prompt);
         if (shared > best_shared) {
             best_shared = shared;
             best = i;

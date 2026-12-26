@@ -30,6 +30,7 @@ const dsv41VisionKey = @import("../../../sdk/weights/load.zig").dsv41VisionKey;
 const KVCache = @import("../kv/cache.zig").KVCache;
 const bf16Scalar = @import("../load/weights.zig").bf16Scalar;
 const mrope = @import("../../../sdk/vision/mrope.zig");
+const token_scan = @import("../../../sdk/util/token_scan.zig");
 const mropeContext = @import("../methods/mrope.zig").mropeContext;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
@@ -2070,7 +2071,7 @@ fn adoptSearch(xfm: *const Transformer, prompt: []const u32, retained_only: bool
     var best: ?Adopt = null;
     var newest: u64 = 0;
     for (xfm.plugin.?.seqs) |q| if (q.slot != 0 and (!retained_only or q.retained)) {
-        const n = std.mem.indexOfDiff(u32, q.tokens.items, prompt) orelse @min(q.tokens.items.len, prompt.len);
+        const n = token_scan.commonPrefixLen(u32, q.tokens.items, prompt);
         if (n == 0 or n * 2 < prompt.len) continue;
         if (best == null or n > best.?.len or (n == best.?.len and q.at > newest)) {
             best = .{ .slot = q.slot, .len = n, .tail = q.tokens.items[n..] };
