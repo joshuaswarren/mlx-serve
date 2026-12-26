@@ -52,6 +52,14 @@ pub fn commonPrefixLen(comptime T: type, a: []const T, b: []const T) usize {
     return i;
 }
 
+/// A prefix must match through `incumbent` to improve it; the boundary pair rejects sibling turns before scanning.
+pub fn commonPrefixLenAbove(comptime T: type, a: []const T, b: []const T, incumbent: usize) ?usize {
+    if (incumbent >= @min(a.len, b.len) or a[incumbent] != b[incumbent]) return null;
+    if (incumbent > 0 and a[incumbent - 1] != b[incumbent - 1]) return null;
+    const shared = commonPrefixLen(T, a, b);
+    return if (shared > incumbent) shared else null;
+}
+
 test "lastSite: the latest site below the bound, across lane boundaries and the scalar tail" {
     var hay: [70]u32 = undefined;
     for (&hay, 0..) |*t, i| t.* = @intCast(i % 7);
@@ -63,6 +71,22 @@ test "lastSite: the latest site below the bound, across lane boundaries and the 
     try std.testing.expectEqual(@as(?usize, 62), lastSite(&hay, 69, &.{6}));
     try std.testing.expectEqual(@as(?usize, 63), lastSite(&hay, 68, &.{ 0, 1 }));
     try std.testing.expectEqual(@as(?usize, null), lastSite(&hay, 67, &.{ 0, 1, 9 }));
+}
+
+test "commonPrefixLenAbove agrees with the exact scan across hits, ties and earlier mismatches" {
+    var prompt: [67]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(i);
+    for (0..prompt.len + 1) |len| {
+        for (0..len + 1) |fork| {
+            var stored = prompt;
+            if (fork < len) stored[fork] = 1000;
+            for (0..prompt.len + 1) |incumbent| {
+                const full = commonPrefixLen(u32, stored[0..len], &prompt);
+                const expect: ?usize = if (full > incumbent) full else null;
+                try std.testing.expectEqual(expect, commonPrefixLenAbove(u32, stored[0..len], &prompt, incumbent));
+            }
+        }
+    }
 }
 
 test "commonPrefixLen: the first differing index, across lane boundaries, the scalar tail and unequal lengths" {

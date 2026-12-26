@@ -1407,15 +1407,15 @@ pub const DiskTier = struct {
             if (e.poisoned) continue; // a failed write killed it: this is a MISS
             if (e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant, quant)) continue;
-            const max_shared = @min(@min(e.tokens.len, prompt_ids.len), mediaSharedBound(e.media, media));
-            const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], prompt_ids);
-            const usable: u32 = @intCast(@min(shared, e.kv_len));
-            // Strict: the caller may restore one row short of a full match.
-            if (e.ring) |r| if (usable <= r.floor(self.chunk_tokens)) continue;
-            if (usable > best_usable) {
-                best_usable = usable;
-                best_idx = i;
-            }
+            const max_usable = @min(e.tokens.len, prompt_ids.len, e.kv_len, mediaSharedBound(e.media, media));
+            // The caller may restore one row short of a full match.
+            const floor = if (e.ring) |r| r.floor(self.chunk_tokens) else 0;
+            const incumbent = @max(best_usable, floor);
+            if (max_usable <= incumbent) continue;
+            const usable = token_scan.commonPrefixLenAbove(u32, e.tokens[0..max_usable], prompt_ids, @intCast(incumbent)) orelse continue;
+            best_usable = @intCast(usable);
+            best_idx = i;
+            if (usable == prompt_ids.len) break;
         }
         if (best_idx) |idx| return .{ .idx = idx, .usable = best_usable };
         return null;
@@ -9928,6 +9928,29 @@ fn syntheticEntry(id: u64, tokens: []u32, ssm_positions: []u32) !IndexEntry {
         .media = try testing.allocator.alloc(MediaSpan, 0),
         .last_used = id,
     };
+}
+
+test "DiskTier: SSD prefix lookup keeps the first tie and rejects a ring at its floor" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, testing.io, &buf);
+    var tier = try DiskTier.init(testing.allocator, testing.io, base, "fp-match-bound", 0, 128);
+    defer tier.deinit();
+
+    const prompt = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    for ([_]u32{ 6, 4, 4, 5 }, 0..) |usable, i| {
+        const ids = try testing.allocator.dupe(u32, &prompt);
+        var entry = try syntheticEntry(@intCast(i + 1), ids, &.{});
+        errdefer freeSyntheticEntry(&entry);
+        entry.kv_len = usable;
+        if (i == 0) entry.ring = .{ .window = 6 };
+        if (i == 3) entry.tokens[3] = 99;
+        try tier.entries.append(testing.allocator, entry);
+    }
+    const match = tier.bestMatch(&prompt, false, kv_quant.KVQuantConfig.dense, &.{}).?;
+    try testing.expectEqual(@as(usize, 1), match.idx);
+    try testing.expectEqual(@as(u32, 4), match.usable);
 }
 
 test "DiskTier: checkpoint thinning never removes the low grid anchors" {
