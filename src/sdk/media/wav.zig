@@ -11,6 +11,7 @@
 //! it is trivially unit-testable.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Encode `samples` (mono, f32 in [-1, 1]) as a 16-bit PCM WAV at `sample_rate`.
 /// Returns an owned byte slice the caller frees. Samples are clamped before
@@ -70,15 +71,21 @@ pub fn encodePcm16(
 
 pub fn writePcm16(buf: []u8, samples: []const f32) void {
     std.debug.assert(buf.len == samples.len * 2);
-    var off: usize = 0;
-    for (samples) |s| {
-        const clamped = std.math.clamp(s, -1.0, 1.0);
-        // Symmetric scale by 32767 (matches common float→PCM16 conventions and
-        // avoids -32768 overflow on exactly -1.0 after rounding).
-        const scaled = std.math.round(clamped * 32767.0);
-        const v: i16 = @intFromFloat(scaled);
-        writeI16LE(buf[off .. off + 2], v);
-        off += 2;
+    const lanes = 8;
+    const Samples = @Vector(lanes, f32);
+    const Pcm = @Vector(lanes, i16);
+    var i: usize = 0;
+    // Symmetric scale by 32767 avoids producing -32768 at exactly -1.0.
+    while (samples.len - i >= lanes) : (i += lanes) {
+        const input: Samples = samples[i..][0..lanes].*;
+        const clamped = std.math.clamp(input, @as(Samples, @splat(-1)), @as(Samples, @splat(1)));
+        const pcm: Pcm = @intFromFloat(@round(clamped * @as(Samples, @splat(32767))));
+        const bytes: [lanes * 2]u8 = @bitCast(if (builtin.target.cpu.arch.endian() == .little) pcm else @byteSwap(pcm));
+        buf[i * 2 ..][0..bytes.len].* = bytes;
+    }
+    for (samples[i..], i..) |s, at| {
+        const scaled = @round(std.math.clamp(s, -1.0, 1.0) * 32767.0);
+        writeI16LE(buf[at * 2 ..][0..2], @intFromFloat(scaled));
     }
 }
 
@@ -338,6 +345,38 @@ test "encodePcm16 quantizes and clamps samples correctly" {
     try std.testing.expectEqual(@as(i16, -32767), std.mem.readInt(i16, pcm[4..6], .little));
     try std.testing.expectEqual(@as(i16, 32767), std.mem.readInt(i16, pcm[6..8], .little)); // clamped 2.0
     try std.testing.expectEqual(@as(i16, -32767), std.mem.readInt(i16, pcm[8..10], .little)); // clamped -2.0
+}
+
+test "writePcm16 is scalar-identical at unaligned destinations and vector tails" {
+    var samples: [263]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x7300);
+    for (&samples, 0..) |*s, i| {
+        const half: f32 = (@as(f32, @floatFromInt(@as(i32, @intCast(i)) * 253 - 32768)) + 0.5) / 32767;
+        const below: f32 = @bitCast(@as(u32, @bitCast(half)) - 1);
+        const above: f32 = @bitCast(@as(u32, @bitCast(half)) + 1);
+        s.* = switch (i % 4) {
+            0 => below,
+            1 => half,
+            2 => above,
+            else => @bitCast(prng.random().int(u32)),
+        };
+    }
+    samples[0..7].* = .{ -1, 1, 0, -0.0, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32) };
+
+    var expected: [samples.len * 2]u8 = undefined;
+    for (samples, 0..) |s, i| {
+        const v: i16 = @intFromFloat(std.math.round(std.math.clamp(s, -1, 1) * 32767));
+        std.mem.writeInt(i16, expected[i * 2 ..][0..2], v, .little);
+    }
+    var buf: [samples.len * 2 + 2]u8 = @splat(0x5a);
+    for ([_]usize{ 0, 1, 7, 8, 9, 15, 16, 17, samples.len }) |n| {
+        const out = buf[1..][0 .. n * 2];
+        buf[1 + out.len] = 0x5a;
+        writePcm16(out, samples[0..n]);
+        try std.testing.expectEqualSlices(u8, expected[0..out.len], out);
+        try std.testing.expectEqual(@as(u8, 0x5a), buf[0]);
+        try std.testing.expectEqual(@as(u8, 0x5a), buf[1 + out.len]);
+    }
 }
 
 test "encodePcm16 stereo block align and length" {
