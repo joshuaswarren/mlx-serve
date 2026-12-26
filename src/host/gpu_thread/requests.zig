@@ -186,19 +186,22 @@ pub const MAX_MERGED_WEIGHT: usize = 256;
 /// Only a contiguous run merges: other gen jobs keep their place in the queue.
 /// Returns the new count.
 pub fn takeMergeable(queue: *std.ArrayList(*GenRequest), batch: []*GenRequest, n: usize) usize {
-    const m = batch[0].merge orelse return n;
+    const first = batch[0];
+    const m = first.merge orelse return n;
     var weight: usize = 0;
     for (batch[0..n]) |r| weight += r.merge.?.weight;
-    var count = n;
-    while (count < batch.len and queue.items.len > 0) {
-        const next = queue.items[0];
+    var take: usize = 0;
+    for (queue.items[0..@min(batch.len - n, queue.items.len)]) |next| {
         const nm = next.merge orelse break;
-        if (next.model != batch[0].model or nm.run_many != m.run_many or weight + nm.weight > MAX_MERGED_WEIGHT) break;
+        if (next.model != first.model or nm.run_many != m.run_many or weight + nm.weight > MAX_MERGED_WEIGHT) break;
         weight += nm.weight;
-        batch[count] = queue.orderedRemove(0);
-        count += 1;
+        take += 1;
     }
-    return count;
+    if (take != 0) {
+        @memcpy(batch[n..][0..take], queue.items[0..take]);
+        queue.replaceRangeAssumeCapacity(0, take, &.{});
+    }
+    return n + take;
 }
 
 /// Model-unload work item. Posted by `unloadModel` after the conn thread
@@ -251,7 +254,30 @@ test "takeMergeable: merges the contiguous run of same-model decision jobs withi
     batch[0] = &r[0];
     try testing.expectEqual(@as(usize, 3), takeMergeable(&q, &batch, 1));
     try testing.expectEqual(&r[2], batch[2]);
-    try testing.expectEqual(&r[3], q.items[0]); // stays queued for the next tick
+    try testing.expectEqualSlices(*GenRequest, &.{ &r[3], &r[4] }, q.items);
+
+    // A full output slice can be extended on the next pass without reordering the queue.
+    q.clearRetainingCapacity();
+    try q.appendSlice(a, &.{ &r[1], &r[2], &r[3], &r[4] });
+    try testing.expectEqual(@as(usize, 2), takeMergeable(&q, batch[0..2], 1));
+    try testing.expectEqualSlices(*GenRequest, &.{ &r[0], &r[1] }, batch[0..2]);
+    try testing.expectEqualSlices(*GenRequest, &.{ &r[2], &r[3], &r[4] }, q.items);
+    try testing.expectEqual(@as(usize, 3), takeMergeable(&q, &batch, 2));
+    try testing.expectEqualSlices(*GenRequest, &.{ &r[0], &r[1], &r[2] }, batch[0..3]);
+    try testing.expectEqualSlices(*GenRequest, &.{ &r[3], &r[4] }, q.items);
+
+    // A request taking the batch to exactly the weight cap is still admitted.
+    r[3].merge.?.weight = 50;
+    try testing.expectEqual(@as(usize, 4), takeMergeable(&q, &batch, 3));
+    try testing.expectEqual(&r[3], batch[3]);
+    try testing.expectEqualSlices(*GenRequest, &.{&r[4]}, q.items);
+
+    q.clearRetainingCapacity();
+    try q.appendSlice(a, &.{ &r[1], &r[2] });
+    const capacity = q.capacity;
+    try testing.expectEqual(@as(usize, 3), takeMergeable(&q, &batch, 1));
+    try testing.expectEqual(@as(usize, 0), q.items.len);
+    try testing.expectEqual(capacity, q.capacity);
 
     // A media job ahead of a decision job keeps its place; nothing jumps it.
     q.clearRetainingCapacity();
