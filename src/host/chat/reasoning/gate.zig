@@ -289,6 +289,8 @@ pub const ReasoningGate = struct {
     reasoning_scan: ReasoningScan,
 
     // Per-step event output buffers (valid until next `step`/`finish`/`deinit`)
+    plain_events: [2]Event = undefined,
+    plain_bytes: [32]u8 = undefined,
     emit_buf: std.ArrayList(u8) = .empty,
     raw_events: std.ArrayList(RawEvent) = .empty,
     events: std.ArrayList(Event) = .empty,
@@ -399,12 +401,9 @@ pub const ReasoningGate = struct {
         stop_sequences: []const []const u8,
         utf8_carry_len: usize,
     ) ![]const Event {
+        if (!self.atomic.active()) return self.stepText(allocator, token_text, stop_sequences, utf8_carry_len);
         self.beginEmit();
-        if (self.atomic.active()) {
-            try self.stepAtomic(allocator, token_id, token_text, stop_sequences, utf8_carry_len);
-        } else {
-            try self.stepText(allocator, token_text, stop_sequences, utf8_carry_len);
-        }
+        try self.stepAtomic(allocator, token_id, token_text, stop_sequences, utf8_carry_len);
         return self.materializeEvents(allocator);
     }
 
@@ -721,7 +720,7 @@ pub const ReasoningGate = struct {
         raw_token_text: []const u8,
         stop_sequences: []const []const u8,
         utf8_carry_len: usize,
-    ) !void {
+    ) ![]const Event {
         var token_text = raw_token_text;
         if (self.keep_raw_buf) {
             if (stop_sequences.len > 0) {
@@ -731,7 +730,7 @@ pub const ReasoningGate = struct {
                     self.stopped = true;
                     self.matched_stop = m;
                 }
-                if (token_text.len == 0) return;
+                if (token_text.len == 0) return &.{};
             } else {
                 try self.raw_buf.appendSlice(allocator, token_text);
             }
@@ -744,20 +743,44 @@ pub const ReasoningGate = struct {
                     self.stopped = true;
                     self.matched_stop = m;
                 }
-                if (token_text.len == 0) return;
+                if (token_text.len == 0) return &.{};
             } else if (self.gated) {
                 try self.text_buf.appendSlice(allocator, token_text);
             }
         }
-        try self.raw_events.append(allocator, .{ .lps_sent = .{ .bytes = token_text.len, .carry = utf8_carry_len } });
+        const sent: LpsSent = .{ .bytes = token_text.len, .carry = utf8_carry_len };
+        if (!self.gated and !self.in_think_block and !self.has_tools) {
+            // A single payload needs no spans to repair if the byte buffer grows.
+            self.plain_events[0] = .{ .lps_sent = sent };
+            const vis = try self.plainContent(allocator, token_text) orelse return self.plain_events[0..1];
+            if (vis.len == 0) {
+                self.plain_events[1] = .lps_drop_pending;
+            } else if (vis.len <= self.plain_bytes.len) {
+                const dst = self.plain_bytes[0..vis.len];
+                @memcpy(dst, vis);
+                self.plain_events[1] = .{ .content = dst };
+            } else {
+                self.emit_buf.clearRetainingCapacity();
+                try self.emit_buf.appendSlice(allocator, vis);
+                self.plain_events[1] = .{ .content = self.emit_buf.items };
+            }
+            return &self.plain_events;
+        }
 
+        self.beginEmit();
+        try self.raw_events.append(allocator, .{ .lps_sent = sent });
         if (self.gated) {
             try self.stepTextGated(allocator, token_text);
         } else if (self.in_think_block) {
             try self.stepTextPlainThink(allocator, token_text);
-        } else {
-            try self.stepTextPlainContent(allocator, token_text);
+        } else if (try self.plainContent(allocator, token_text)) |vis| {
+            if (vis.len == 0) {
+                try self.raw_events.append(allocator, .lps_drop_pending);
+            } else {
+                try self.pushContent(allocator, vis);
+            }
         }
+        return self.materializeEvents(allocator);
     }
 
     fn stepTextGated(self: *ReasoningGate, allocator: std.mem.Allocator, token_text: []const u8) !void {
@@ -955,7 +978,8 @@ pub const ReasoningGate = struct {
         }
     }
 
-    fn stepTextPlainContent(self: *ReasoningGate, allocator: std.mem.Allocator, token_text: []const u8) !void {
+    // Null suppresses a marker; empty visible text retires pending logprobs for the dropped chunk.
+    fn plainContent(self: *ReasoningGate, allocator: std.mem.Allocator, token_text: []const u8) !?[]const u8 {
         const was_skipping = self.muse_skip_header;
         self.muse_skip_header = museHeaderSkipNext(self.muse_skip_header, token_text);
         if (was_skipping or self.muse_skip_header) {
@@ -967,7 +991,7 @@ pub const ReasoningGate = struct {
                 self.think_close_tag = "<|eom|>";
             }
             if (!self.muse_skip_header) self.muse_head.clearRetainingCapacity();
-            return;
+            return null;
         }
         const first_plain = !self.seen_plain_token;
         self.seen_plain_token = true;
@@ -982,21 +1006,17 @@ pub const ReasoningGate = struct {
             self.skipped_think_open = false;
             self.saw_think_open = true;
             try self.think_buf.appendSlice(allocator, opener);
-            return;
+            return null;
         };
         const can_skip_marker = if (is_bare) (self.split_thinking and !self.think_closed) else true;
         if (can_skip_marker and isChannelMarkerToken(token_text, self.dialect)) {
             self.channel_armed = (self.dialect == null or self.dialect == .gemma) and std.mem.eql(u8, token_text, "<|channel>");
-            return;
+            return null;
         }
         self.channel_armed = false;
         const vis = self.applyLead(token_text, true);
-        if (vis.len == 0) {
-            try self.raw_events.append(allocator, .lps_drop_pending);
-        } else {
-            self.content_started = true;
-            try self.pushContent(allocator, vis);
-        }
+        if (vis.len > 0) self.content_started = true;
+        return vis;
     }
 
     fn finishText(self: *ReasoningGate, allocator: std.mem.Allocator) !void {
@@ -1024,6 +1044,31 @@ pub const ReasoningGate = struct {
 };
 
 // ── tests ──
+
+test "ReasoningGate plain text emits inline events and owns a copy of the token" {
+    const a = testing.allocator;
+    var gate = ReasoningGate.init(.{});
+    defer gate.deinit(a);
+
+    const leading = try gate.step(testing.failing_allocator, 1, " \n", &.{}, 0);
+    try testing.expectEqual(@as(usize, 2), leading.len);
+    try testing.expectEqual(LpsSent{ .bytes = 2, .carry = 0 }, leading[0].lps_sent);
+    try testing.expectEqual(.lps_drop_pending, std.meta.activeTag(leading[1]));
+
+    var piece: [5]u8 = "Hello".*;
+    const text = try gate.step(testing.failing_allocator, 2, &piece, &.{}, 1);
+    try testing.expectEqual(@as(usize, 2), text.len);
+    try testing.expectEqual(LpsSent{ .bytes = 5, .carry = 1 }, text[0].lps_sent);
+    @memset(&piece, 'x');
+    try testing.expectEqualStrings("Hello", text[1].content);
+
+    const later = try gate.step(testing.failing_allocator, 3, " \n", &.{}, 0);
+    try testing.expectEqualStrings(" \n", later[1].content);
+
+    const long: [96]u8 = @splat('A');
+    const grown = try gate.step(a, 4, &long, &.{}, 0);
+    try testing.expectEqualStrings(&long, grown[1].content);
+}
 
 const OPENER: u32 = 248068;
 const CLOSER: u32 = 248069;
