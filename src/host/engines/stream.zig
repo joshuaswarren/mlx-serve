@@ -148,6 +148,20 @@ pub const Stream = struct {
         self.out_event.set(self.io);
     }
 
+    fn pushTokenBurst(self: *Stream, tokens: []const u32) void {
+        self.out_mu.lockUncancelable(self.io);
+        defer self.out_mu.unlock(self.io);
+
+        self.out_buf.appendSlice(self.allocator, tokens) catch {
+            // A smaller append may still fit when growing for the whole burst fails.
+            for (tokens) |t| self.out_buf.append(self.allocator, t) catch |err| self.latchError(@errorName(err));
+        };
+        self.completion_tokens += @intCast(tokens.len);
+        self.was_pad_only = self.was_pad_only and std.mem.allEqual(u32, tokens, 0);
+        self.out_cond.broadcast(self.io);
+        self.out_event.set(self.io);
+    }
+
     fn latchError(self: *Stream, name: []const u8) void {
         if (self.error_code == null) self.error_code = self.allocator.dupe(u8, name) catch null;
         self.state = .errored;
@@ -298,8 +312,14 @@ pub fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.A
         },
         .tokens => {
             if (ev.constraint_at != std.math.maxInt(u32)) s.publishConstraintSpan(ev.constraint_at, ev.constraint_offset);
+            const tokens = abi.items(u32, ev.tokens);
             const lps = abi.items(abi.Logprob, ev.logprobs);
-            for (abi.items(u32, ev.tokens), 0..) |t, i| s.pushTokenWithLogprob(t, if (i < lps.len) fromEvent(s.allocator, lps[i]) else null);
+            if (tokens.len > 1 and lps.len == 0) {
+                @branchHint(.unlikely);
+                @call(.never_inline, Stream.pushTokenBurst, .{ s, tokens });
+            } else {
+                for (tokens, 0..) |t, i| s.pushTokenWithLogprob(t, if (i < lps.len) fromEvent(s.allocator, lps[i]) else null);
+            }
         },
         .audio => {
             s.out_mu.lockUncancelable(s.io);
@@ -376,6 +396,31 @@ test "stream: prefilled, tokens with their logprobs, then finished reach the rea
     try testing.expectEqual(@as(usize, 2), s.logprobs_buf.items.len);
     try testing.expectEqual(@as(u32, 9), s.logprobs_buf.items[0].top_logprobs[0].token_id);
     try testing.expectEqual(@as(u32, 1), s.refs.load(.acquire));
+}
+
+test "stream: a token burst is delivered in order with one queue allocation" {
+    var budget = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 2, .resize_fail_index = 0 });
+    const s = try Stream.create(budget.allocator(), testing.io);
+    defer s.release();
+
+    const n = 64;
+    const t = try std.Thread.spawn(.{}, struct {
+        fn publish(st: *Stream) void {
+            var tokens: [n]u32 = undefined;
+            for (&tokens, 0..) |*token, i| token.* = @intCast(i);
+            _ = send(st, .{ .kind = .tokens, .tokens = abi.span(u32, &tokens) });
+            st.markFinished("length");
+        }
+    }.publish, .{s});
+    defer t.join();
+
+    for (0..n) |i| {
+        try testing.expectEqual(NextResult{ .token = @intCast(i) }, s.waitNextTimeout(5000).?);
+    }
+    try testing.expectEqual(NextResult.done, s.waitNextTimeout(5000).?);
+    try testing.expectEqual(@as(u32, n), s.completion_tokens);
+    try testing.expect(!s.was_pad_only);
+    try testing.expectEqual(@as(usize, 2), budget.allocations);
 }
 
 test "stream: a failed finish carries its name, the refused bill and the loop cut; a cancel reads as done" {
