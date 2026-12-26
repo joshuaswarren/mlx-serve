@@ -41,6 +41,62 @@ pub const PldLookup = struct {
     }
 };
 
+/// Look up the trailing key of `prompt ++ generated ++ {next}` and copy its
+/// latest prior continuation into `draft`, without joining the history.
+pub fn findSplitMatch(
+    allocator: std.mem.Allocator,
+    prompt: []const u32,
+    generated: []const u32,
+    next: u32,
+    key_len: usize,
+    draft: []u32,
+) !?[]const u32 {
+    const total = prompt.len + generated.len + 1;
+    if (key_len == 0 or key_len >= total or draft.len == 0) return null;
+
+    var key_buf: [32]u32 = undefined;
+    if (key_len > key_buf.len) {
+        const committed = try allocator.alloc(u32, total);
+        defer allocator.free(committed);
+        @memcpy(committed[0..prompt.len], prompt);
+        @memcpy(committed[prompt.len..][0..generated.len], generated);
+        committed[total - 1] = next;
+        const lookup: PldLookup = .{ .committed = committed, .key_len = @intCast(key_len) };
+        const match = lookup.findMatch(committed[total - key_len ..], @intCast(draft.len)) orelse return null;
+        @memcpy(draft[0..match.len], match);
+        return draft[0..match.len];
+    }
+    const key = key_buf[0..key_len];
+    tailWindow(key, prompt, generated, next);
+
+    const start = lastSplitSite(prompt, generated, key) orelse return null;
+    const end = start + key_len;
+    const result = draft[0..@min(draft.len, total - end)];
+    for (result, end..) |*token, i| {
+        token.* = if (i < prompt.len) prompt[i] else if (i < total - 1) generated[i - prompt.len] else next;
+    }
+    return result;
+}
+
+fn lastSplitSite(prompt: []const u32, generated: []const u32, key: []const u32) ?usize {
+    if (lastContainedSite(generated, key)) |i| return prompt.len + i;
+
+    // The only sites between the two contiguous searches cross the join.
+    var left = @max(1, key.len -| generated.len);
+    while (left <= @min(prompt.len, key.len - 1)) : (left += 1) {
+        const i = prompt.len - left;
+        if (std.mem.eql(u32, prompt[i..], key[0..left]) and
+            std.mem.eql(u32, generated[0 .. key.len - left], key[left..])) return i;
+    }
+    return lastContainedSite(prompt, key);
+}
+
+fn lastContainedSite(tokens: []const u32, key: []const u32) ?usize {
+    if (key.len == 1) return std.mem.lastIndexOfScalar(u32, tokens, key[0]);
+    if (tokens.len < key.len) return null;
+    return lastSite(tokens, tokens.len - key.len + 1, key);
+}
+
 /// Adaptive gating helper.
 ///
 /// Given the current request's tokenized prompt, estimate the proportion of
@@ -123,6 +179,30 @@ pub fn tailMatchFraction(committed: []const u32, window: usize, key_len: u32) f3
 }
 
 // ── tests ──
+
+test "split prompt lookup matches concatenated lookup at every join" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x504c44);
+    var committed: [100]u32 = undefined;
+    for (1..committed.len + 1) |len| {
+        const history = committed[0..len];
+        for (history) |*token| token.* = prng.random().intRangeAtMost(u32, 0, 4);
+        // Include overlapping hits and keys that require the long-key fallback.
+        if (len % 5 == 0) @memset(history, 2);
+        for ([_]usize{ 0, 1, 2, 3, 6, 32, 33, 48, len, len + 1 }) |k| {
+            for ([_]usize{ 0, 1, 5, 15 }) |width| {
+                const lookup: PldLookup = .{ .committed = history, .key_len = @intCast(k) };
+                const want = if (k < len) lookup.findMatch(history[len - k ..], @intCast(width)) else null;
+                for (0..len) |split| {
+                    var scratch: [15]u32 = undefined;
+                    const got = try findSplitMatch(a, history[0..split], history[split .. len - 1], history[len - 1], k, scratch[0..width]);
+                    try std.testing.expectEqual(want == null, got == null);
+                    if (want) |expected| try std.testing.expectEqualSlices(u32, expected, got.?);
+                }
+            }
+        }
+    }
+}
 
 test "PldLookup.findMatch returns slice at latest match site" {
     const committed = [_]u32{ 0, 1, 2, 3, 1, 2, 4, 5, 6 };

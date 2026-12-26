@@ -238,24 +238,8 @@ pub fn nextPld(
     // (ends at t1). The lookup returns candidates for "what comes after t1".
     const prompt = self.prompt_ids_owned;
     const generated = self.generated_ids.items;
-    const total_len = prompt.len + generated.len + 1;
-
-    var committed = try allocator.alloc(u32, total_len);
-    defer allocator.free(committed);
-    @memcpy(committed[0..prompt.len], prompt);
-    @memcpy(committed[prompt.len .. prompt.len + generated.len], generated);
-    committed[total_len - 1] = t1;
-
-    var draft_slice: ?[]const u32 = null;
-    if (klen <= total_len - 1) {
-        const key_start = total_len - klen;
-        const key = committed[key_start..total_len];
-        const lookup = pld_index.PldLookup{ .committed = committed, .key_len = klen };
-        draft_slice = lookup.findMatch(key, max_draft);
-    }
-    if (draft_slice) |d| {
-        if (d.len == 0) draft_slice = null;
-    }
+    var draft_buf: [15]u32 = undefined;
+    var draft_slice = try pld_index.findSplitMatch(allocator, prompt, generated, t1, klen, draft_buf[0..max_draft]);
 
     // ── Phase 1b: Recall ──
     // The in-context lookup found nothing; ask the persistent record of what
@@ -265,7 +249,10 @@ pub fn nextPld(
     var recall_used = false;
     var recall_proposed: i64 = 0;
     if (draft_slice == null) {
-        if (self.recallAsk(committed, max_draft)) |copy| {
+        var recall_buf: [recall_mod.max_match]u32 = undefined;
+        const tail = recall_buf[0..@min(recall_buf.len, prompt.len + generated.len + 1)];
+        pld_index.tailWindow(tail, prompt, generated, t1);
+        if (self.recallAsk(tail, max_draft)) |copy| {
             draft_slice = copy;
             recall_used = true;
             recall_proposed = @intCast(copy.len);
