@@ -92,29 +92,40 @@ pub fn coverResample(
     const y_off = (@as(f32, @floatFromInt(sh)) - win_h) * 0.5;
     const plane = sw * sh;
 
-    for (0..th) |oy| {
-        const fy = y_off + (@as(f32, @floatFromInt(oy)) + 0.5) * win_h / @as(f32, @floatFromInt(th)) - 0.5;
-        const fy0 = @floor(fy);
-        const wy = fy - fy0;
-        const y0 = clampIdx(@intFromFloat(fy0), sh);
-        const y1 = clampIdx(@as(isize, @intFromFloat(fy0)) + 1, sh);
-        for (0..tw) |ox| {
+    // Column taps do not depend on the row. Tile them to keep scratch bounded.
+    const Tap = struct { x0: usize, x1: usize, wx: f32 };
+    var taps: [128]Tap = undefined;
+    var col: usize = 0;
+    while (col < tw) {
+        const tile = taps[0..@min(taps.len, tw - col)];
+        for (tile, col..) |*tap, ox| {
             const fx = x_off + (@as(f32, @floatFromInt(ox)) + 0.5) * win_w / @as(f32, @floatFromInt(tw)) - 0.5;
             const fx0 = @floor(fx);
-            const wx = fx - fx0;
-            const x0 = clampIdx(@intFromFloat(fx0), sw);
-            const x1 = clampIdx(@as(isize, @intFromFloat(fx0)) + 1, sw);
-            for (0..3) |c| {
-                const p00: f32 = if (layout == .hwc_u8) @floatFromInt(src[(y0 * sw + x0) * 3 + c]) else src[c * plane + y0 * sw + x0];
-                const p10: f32 = if (layout == .hwc_u8) @floatFromInt(src[(y0 * sw + x1) * 3 + c]) else src[c * plane + y0 * sw + x1];
-                const p01: f32 = if (layout == .hwc_u8) @floatFromInt(src[(y1 * sw + x0) * 3 + c]) else src[c * plane + y1 * sw + x0];
-                const p11: f32 = if (layout == .hwc_u8) @floatFromInt(src[(y1 * sw + x1) * 3 + c]) else src[c * plane + y1 * sw + x1];
-                const top = p00 * (1.0 - wx) + p10 * wx;
-                const bot = p01 * (1.0 - wx) + p11 * wx;
-                const val = top * (1.0 - wy) + bot * wy;
-                out[c * th * tw + oy * tw + ox] = if (layout == .hwc_u8) val / 255.0 else val;
+            const x: isize = @intFromFloat(fx0);
+            tap.* = .{ .x0 = clampIdx(x, sw), .x1 = clampIdx(x + 1, sw), .wx = fx - fx0 };
+        }
+        for (0..th) |oy| {
+            const fy = y_off + (@as(f32, @floatFromInt(oy)) + 0.5) * win_h / @as(f32, @floatFromInt(th)) - 0.5;
+            const fy0 = @floor(fy);
+            const wy = fy - fy0;
+            const y: isize = @intFromFloat(fy0);
+            const row0 = clampIdx(y, sh) * sw;
+            const row1 = clampIdx(y + 1, sh) * sw;
+            for (tile, col..) |tap, ox| {
+                const x0, const x1, const wx = .{ tap.x0, tap.x1, tap.wx };
+                for (0..3) |c| {
+                    const p00: f32 = if (layout == .hwc_u8) @floatFromInt(src[(row0 + x0) * 3 + c]) else src[c * plane + row0 + x0];
+                    const p10: f32 = if (layout == .hwc_u8) @floatFromInt(src[(row0 + x1) * 3 + c]) else src[c * plane + row0 + x1];
+                    const p01: f32 = if (layout == .hwc_u8) @floatFromInt(src[(row1 + x0) * 3 + c]) else src[c * plane + row1 + x0];
+                    const p11: f32 = if (layout == .hwc_u8) @floatFromInt(src[(row1 + x1) * 3 + c]) else src[c * plane + row1 + x1];
+                    const top = p00 * (1.0 - wx) + p10 * wx;
+                    const bot = p01 * (1.0 - wx) + p11 * wx;
+                    const val = top * (1.0 - wy) + bot * wy;
+                    out[c * th * tw + oy * tw + ox] = if (layout == .hwc_u8) val / 255.0 else val;
+                }
             }
         }
+        col += tile.len;
     }
 }
 
@@ -218,4 +229,29 @@ test "image pixels: hasRealAlpha detects any pixel with alpha < 255" {
     try testing.expect(!hasRealAlpha(&.{ 10, 20, 30, 255, 40, 50, 60, 255 }));
     try testing.expect(hasRealAlpha(&.{ 10, 20, 30, 255, 40, 50, 60, 254 }));
     try testing.expect(hasRealAlpha(&.{ 0, 0, 0, 0 }));
+}
+
+test "image pixels: cover crop preserves both layouts across a wide row" {
+    const w = 259;
+    const h = 3;
+    const rgb = [_]u8{
+        0, 0,   17, 64, 0,   17, 255, 0,   17,
+        0, 255, 17, 64, 255, 17, 255, 255, 17,
+    };
+    var planar: [rgb.len]f32 = undefined;
+    for (0..6) |i| for (0..3) |c| {
+        planar[c * 6 + i] = @floatFromInt(rgb[i * 3 + c]);
+    };
+    var from_bytes: [3 * w * h]f32 = undefined;
+    var from_planar: [3 * w * h]f32 = undefined;
+    coverResample(.hwc_u8, &rgb, 3, 2, w, h, &from_bytes);
+    coverResample(.chw_f32, &planar, 3, 2, w, h, &from_planar);
+    for (from_bytes, from_planar) |actual, raw| {
+        try testing.expectEqual(@as(u32, @bitCast(raw / 255.0)), @as(u32, @bitCast(actual)));
+    }
+    try testing.expectEqual(@as(f32, 0), from_planar[w]);
+    try testing.expectEqual(@as(f32, 64), from_planar[w + w / 2]);
+    try testing.expectEqual(@as(f32, 255), from_planar[2 * w - 1]);
+    try testing.expect(from_planar[w * h + w / 2] < 127.5);
+    try testing.expect(from_planar[w * h + 2 * w + w / 2] > 127.5);
 }
