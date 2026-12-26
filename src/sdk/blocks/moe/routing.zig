@@ -71,13 +71,8 @@ pub fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream
 /// experts, keep the best `topk_group` groups, and drop every expert outside
 /// them before the final top-k.
 ///
-/// Returns the biased scores with the losing groups pushed far below any
-/// reachable value. The reference writes -inf; we subtract a large FINITE
-/// constant instead, which selects identically (biased scores are
-/// sigmoid+bias, so bounded well inside +/-2) and keeps a non-finite value
-/// out of a tensor that later feeds argpartition. Non-finite sentinels are
-/// how the composed causal-mask arm shipped an all-NaN path that scored a
-/// perfect parity max_err of 0.
+/// The finite sentinel keeps losing groups out of selection without feeding
+/// infinities into the later argpartition.
 fn groupLimitMask(
     biased: mlx.mlx_array,
     n_group: c_int,
@@ -126,55 +121,31 @@ fn groupLimitMask(
         try mlx.check(mlx.mlx_slice(&gidx, gpart, &start, 2, &stop, 2, &stride, 2, s));
     }
 
-    // keep[rows, n_group] = 1 for a surviving group.
     const keep_shape = [_]c_int{ rows, n_group };
     var keep = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(keep);
-    try mlx.check(mlx.mlx_zeros(&keep, &keep_shape, 2, .float32, s));
+    try mlx.check(mlx.mlx_zeros(&keep, &keep_shape, 2, .bool_, s));
     const ones_shape = [_]c_int{ rows, topk_group };
     var ones = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ones);
-    try mlx.check(mlx.mlx_ones(&ones, &ones_shape, 2, .float32, s));
+    try mlx.check(mlx.mlx_ones(&ones, &ones_shape, 2, .bool_, s));
     var keep_set = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(keep_set);
     try mlx.check(mlx.mlx_put_along_axis(&keep_set, keep, gidx, ones, -1, s));
 
-    // Broadcast a group's decision across its experts: [rows, G, 1] -> [rows, G, S] -> [rows, E].
-    const keep3_shape = [_]c_int{ rows, n_group, 1 };
-    var keep3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(keep3);
-    try mlx.check(mlx.mlx_reshape(&keep3, keep_set, &keep3_shape, 3, s));
-    var keep_b = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(keep_b);
-    try mlx.check(mlx.mlx_broadcast_to(&keep_b, keep3, &grouped_shape, 3, s));
-    const flat_shape = [_]c_int{ rows, num_experts };
-    var keep_flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(keep_flat);
-    try mlx.check(mlx.mlx_reshape(&keep_flat, keep_b, &flat_shape, 2, s));
-
-    var biased_flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(biased_flat);
-    try mlx.check(mlx.mlx_reshape(&biased_flat, biased, &flat_shape, 2, s));
+    var cond = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cond);
+    try mlx.check(mlx.mlx_expand_dims(&cond, keep_set, -1, s));
 
     const penalty = mlx.mlx_array_new_float(-1.0e4);
     defer _ = mlx.mlx_array_free(penalty);
-    var pen_full = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pen_full);
-    try mlx.check(mlx.mlx_full(&pen_full, &flat_shape, 2, penalty, .float32, s));
-
-    const zero = mlx.mlx_array_new_float(0.0);
-    defer _ = mlx.mlx_array_free(zero);
-    var cond = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cond);
-    try mlx.check(mlx.mlx_greater(&cond, keep_flat, zero, s));
-
-    var masked_flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(masked_flat);
-    try mlx.check(mlx.mlx_where(&masked_flat, cond, biased_flat, pen_full, s));
+    var masked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(masked);
+    try mlx.check(mlx.mlx_where(&masked, cond, grouped, penalty, s));
 
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_reshape(&out, masked_flat, bsh.ptr, bsh.len, s));
+    try mlx.check(mlx.mlx_reshape(&out, masked, bsh.ptr, bsh.len, s));
     return out;
 }
 
@@ -406,6 +377,33 @@ pub fn kolibriRoutingChain(router_logits: mlx.mlx_array, expert_bias: mlx.mlx_ar
 }
 
 // ── tests ──
+
+test "grouped routing masks each position before restoring batch shape" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const data = [_]f32{
+        0.8,  0.7,  0.95, 0.05, 0.6,  0.55,
+        0.2,  0.21, 0.9,  0.8,  0.75, 0.61,
+        0.8,  0.66, 0.93, 0.7,  0.5,  0.1,
+        0.98, 0.02, 0.8,  0.71, 0.63, 0.52,
+    };
+    const shape = [_]c_int{ 2, 2, 6 };
+    const scores = mlx.mlx_array_new_data(&data, &shape, shape.len, .float32);
+    defer _ = mlx.mlx_array_free(scores);
+
+    const masked = try groupLimitMask(scores, 3, 2, s);
+    defer _ = mlx.mlx_array_free(masked);
+    try mlx.check(mlx.mlx_array_eval(masked));
+    try testing.expectEqualSlices(c_int, &shape, mlx.getShape(masked));
+    const drop: f32 = -1.0e4;
+    const expected = [_]f32{
+        0.8,  0.7,  drop, drop, 0.6,  0.55,
+        drop, drop, 0.9,  0.8,  0.75, 0.61,
+        0.8,  0.66, 0.93, 0.7,  drop, drop,
+        drop, drop, 0.8,  0.71, 0.63, 0.52,
+    };
+    try testing.expectEqualSlices(f32, &expected, mlx.mlx_array_data_float32(masked).?[0..expected.len]);
+}
 
 test "moeRoutingChain produces top-K indices and renormalized softmax weights" {
     const s = mlx.gpuStream();
