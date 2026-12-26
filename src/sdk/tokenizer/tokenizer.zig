@@ -650,41 +650,62 @@ pub const Tokenizer = struct {
 
     fn appendByteLevelDecoded(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u8), raw: []const u8) !void {
         try out.ensureUnusedCapacity(allocator, raw.len);
+        out.items.len += self.decodeByteLevelInto(false, out.unusedCapacitySlice(), raw);
+    }
+
+    /// Reverse the byte map without growing the input. Forward copies allow `dst` to be `raw`.
+    fn decodeByteLevelInto(self: *const Tokenizer, comptime in_place: bool, dst: []u8, raw: []const u8) usize {
         var i: usize = 0;
+        var j: usize = 0;
         while (i < raw.len) {
             // Printable ASCII (0x21..0x7E) is its own reverse-map decode: append runs whole.
             if (i + 16 <= raw.len) {
-                const pm = printableMask(raw[i..][0..16].*);
+                const chunk: Vec16 = raw[i..][0..16].*;
+                const pm = printableMask(chunk);
                 if (pm == 0xFFFF) {
-                    out.appendSliceAssumeCapacity(raw[i..][0..16]);
+                    dst[j..][0..16].* = chunk;
                     i += 16;
+                    j += 16;
                     continue;
                 }
                 if ((pm & 1) != 0) {
                     const run: usize = @ctz(~pm);
-                    out.appendSliceAssumeCapacity(raw[i .. i + run]);
+                    if (in_place)
+                        std.mem.copyForwards(u8, dst[j..][0..run], raw[i..][0..run])
+                    else
+                        @memcpy(dst[j..][0..run], raw[i..][0..run]);
                     i += run;
+                    j += run;
                 }
             }
             if (raw[i] < 0x80) {
-                out.appendAssumeCapacity(self.unicode_to_byte.get(raw[i]) orelse raw[i]);
+                dst[j] = self.unicode_to_byte.get(raw[i]) orelse raw[i];
                 i += 1;
+                j += 1;
                 continue;
             }
             const cp_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 1;
             const end = @min(i + cp_len, raw.len);
             const cp = std.unicode.utf8Decode(raw[i..end]) catch {
-                out.appendAssumeCapacity(raw[i]);
+                dst[j] = raw[i];
                 i += 1;
+                j += 1;
                 continue;
             };
             if (self.unicode_to_byte.get(cp)) |byte| {
-                out.appendAssumeCapacity(byte);
+                dst[j] = byte;
+                j += 1;
             } else {
-                out.appendSliceAssumeCapacity(raw[i..end]);
+                const n = end - i;
+                if (in_place)
+                    std.mem.copyForwards(u8, dst[j..][0..n], raw[i..end])
+                else
+                    @memcpy(dst[j..][0..n], raw[i..end]);
+                j += n;
             }
             i = end;
         }
+        return j;
     }
 
     /// A token's vocabulary text, null for an added token or a `<0xNN>` byte token (its text is not what it decodes
@@ -944,11 +965,9 @@ pub const Tokenizer = struct {
             }
         }
 
-        // Reverse byte-to-unicode mapping: for each unicode char, map back to the original byte
-        var output = std.ArrayList(u8).empty;
-        defer output.deinit(allocator);
-        try self.appendByteLevelDecoded(allocator, &output, token_str.items);
-        return output.toOwnedSlice(allocator);
+        // Decode the joined spellings so a UTF-8 sequence can span tokens.
+        token_str.items.len = self.decodeByteLevelInto(true, token_str.items, token_str.items);
+        return token_str.toOwnedSlice(allocator);
     }
 
     // ── WordPiece (BERT) ──
@@ -1443,4 +1462,20 @@ test {
     _ = @import("pretokenize.zig");
     _ = @import("tokenizer_test.zig");
     _ = @import("nfc.zig");
+}
+
+test "byte-level bulk decode reuses its spelling buffer across token boundaries" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for (buildBytesToUnicode(), 0..) |cp, byte| try tok.unicode_to_byte.put(cp, @intCast(byte));
+    for ([_][]const u8{ "abcdefghijklmnop", "\xc4", "\xa0zABCDEFGHIJKLMNOP", "\xff" }, 0..) |spelling, id| {
+        try tok.id_to_token.put(@intCast(id), spelling);
+    }
+
+    var storage: [std.ArrayList(u8).growCapacity(16)]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&storage);
+    const bytes = try tok.decode(scratch.allocator(), &.{ 0, 1, 2, 99, 3 }, false);
+    defer scratch.allocator().free(bytes);
+    try std.testing.expectEqualStrings("abcdefghijklmnop zABCDEFGHIJKLMNOP\xff", bytes);
 }
