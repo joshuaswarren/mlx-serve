@@ -226,24 +226,66 @@ fn writeKey(m: *value.Meter, w: *std.ArrayList(u8), gpa: Allocator, k: Value, en
     }
 }
 
+fn unescapedEnd(s: []const u8, start: usize, ensure_ascii: bool) usize {
+    @setRuntimeSafety(true);
+    const width = 16;
+    const Block = @Vector(width, u8);
+    var i = start;
+    while (i < s.len) {
+        const end = i + @min(s.len - i, width);
+        if (end - i == width) {
+            const bytes: Block = s[i..][0..width].*;
+            if (!@reduce(.Or, bytes < @as(Block, @splat(0x20))) and
+                !@reduce(.Or, bytes > @as(Block, @splat(0x7e))) and
+                !@reduce(.Or, bytes == @as(Block, @splat('"'))) and
+                !@reduce(.Or, bytes == @as(Block, @splat('\\'))))
+            {
+                i = end;
+                continue;
+            }
+        }
+        while (i < end) : (i += 1) {
+            switch (s[i]) {
+                0...0x1f, '"', '\\' => return i,
+                0x7f => if (ensure_ascii) return i,
+                0x80...0xff => |c| {
+                    if (ensure_ascii) return i;
+                    const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+                    i += @min(s.len - i, len) - 1;
+                },
+                else => {},
+            }
+        }
+    }
+    return i;
+}
+
+fn writeUnicodeEscape(w: *std.ArrayList(u8), gpa: Allocator, cp: u16) error{OutOfMemory}!void {
+    const hex = "0123456789abcdef";
+    try w.appendSlice(gpa, &.{ '\\', 'u', hex[cp >> 12], hex[(cp >> 8) & 15], hex[(cp >> 4) & 15], hex[cp & 15] });
+}
+
 fn writeString(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8, ensure_ascii: bool) error{OutOfMemory}!void {
     @setRuntimeSafety(true);
     try w.append(gpa, '"');
     var i: usize = 0;
     while (i < s.len) {
+        const end_plain = unescapedEnd(s, i, ensure_ascii);
+        if (end_plain > i) {
+            try w.appendSlice(gpa, s[i..end_plain]);
+            i = end_plain;
+            if (i == s.len) break;
+        }
         const c = s[i];
         if (c >= 0x80) {
             const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
             const end = @min(s.len, i + len);
-            if (!ensure_ascii) {
-                try w.appendSlice(gpa, s[i..end]);
-            } else {
-                const cp = value.decodeUtf8(s[i..end]) orelse 0xFFFD;
-                if (cp >= 0x10000) {
-                    const v = cp - 0x10000;
-                    try w.print(gpa, "\\u{x:0>4}\\u{x:0>4}", .{ 0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF) });
-                } else try w.print(gpa, "\\u{x:0>4}", .{cp});
-            }
+            const cp = value.decodeUtf8(s[i..end]) orelse 0xFFFD;
+            if (cp >= 0x10000) {
+                const v = cp - 0x10000;
+                try writeUnicodeEscape(w, gpa, @intCast(0xD800 + (v >> 10)));
+                try writeUnicodeEscape(w, gpa, @intCast(0xDC00 + (v & 0x3FF)));
+            } else try writeUnicodeEscape(w, gpa, @intCast(cp));
             i = end;
             continue;
         }
@@ -254,17 +296,38 @@ fn writeString(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8, ensure_asci
             '\n' => try w.appendSlice(gpa, "\\n"),
             '\r' => try w.appendSlice(gpa, "\\r"),
             '\t' => try w.appendSlice(gpa, "\\t"),
-            0x7F => if (ensure_ascii) try w.appendSlice(gpa, "\\u007f") else try w.append(gpa, c),
+            0x7F => try w.appendSlice(gpa, "\\u007f"),
             0x08 => try w.appendSlice(gpa, "\\b"),
             0x0C => try w.appendSlice(gpa, "\\f"),
-            0...0x07, 0x0B, 0x0E...0x1F => try w.print(gpa, "\\u{x:0>4}", .{c}),
-            else => try w.append(gpa, c),
+            0...0x07, 0x0B, 0x0E...0x1F => try writeUnicodeEscape(w, gpa, c),
+            else => unreachable,
         }
     }
     try w.append(gpa, '"');
 }
 
 const testing = std.testing;
+
+test "template tojson: escapes after ASCII runs, with or without ensure_ascii" {
+    const tail = "\"\\\n\r\t\x08\x0c\x00\x1f\x7fé😀";
+    const escaped = "\\\"\\\\\\n\\r\\t\\b\\f\\u0000\\u001f";
+    const a = testing.allocator;
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(a);
+    const prefix = "0123456789abcdef0123456789abcdef";
+    for (0..prefix.len + 1) |n| {
+        const input = try std.mem.concat(a, u8, &.{ prefix[0..n], tail, prefix });
+        defer a.free(input);
+        for ([_]bool{ false, true }) |ascii| {
+            const last = if (ascii) "\\u007f\\u00e9\\ud83d\\ude00" else "\x7fé😀";
+            const want = try std.mem.concat(a, u8, &.{ "\"", prefix[0..n], escaped, last, prefix, "\"" });
+            defer a.free(want);
+            output.clearRetainingCapacity();
+            try writeString(&output, a, input, ascii);
+            try testing.expectEqualStrings(want, output.items);
+        }
+    }
+}
 
 test "template tojson: a float prints as Python's repr" {
     const cases = [_]struct { f: f64, want: []const u8 }{
