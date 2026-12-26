@@ -1,7 +1,6 @@
-//! Released MLX packs' config.json (`fixtures/mlx_lm/`, per-tensor quant overrides and Prism's `modules` trimmed to
-//! two) through the claim and the parse a served load runs. mlx-lm's `save_config` writes the quant block twice
-//! (`quantization` and `quantization_config`); each config here carries both, and a `quantization_config` naming a
-//! `quant_method` is refused by name.
+//! Release configs through the claim and parse a served load runs. For MLX packs, reproduce mlx-lm's `save_config`
+//! by copying `quantization` into `quantization_config`. A raw release config tests the model claim and parse, not
+//! whether the weights can be loaded.
 
 const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
@@ -68,6 +67,7 @@ const cases = [_]Case{
     case("Jundot_Qwen3.8-Flash-Next-oQ4e-mtp"),
     pinned("glm5_next-mlx-community-4bit"),
     pinned("bailing_hybrid-ling-3.0-tiny-4bit"),
+    pinned("bailing_moe_v3_vl-ling-3.3-flash"),
     pinned("nemochonk"),
     case("dsif2012_NemoChonk-Nano-95B-A7B-Preview-MLX-MXFP4-MXFP8-MTP"),
     pinned("nemochonk-pixtral"),
