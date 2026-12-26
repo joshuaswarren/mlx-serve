@@ -192,14 +192,12 @@ fn serializeMessagesJsonImpl(allocator: std.mem.Allocator, messages: []const Mes
                 // a dict. Templates that need a string (e.g. Gemma 4 with `tojson`
                 // or `string`) still get a usable value. Falls back to a string
                 // for malformed arguments so downstream still sees something.
-                if (std.json.parseFromSlice(std.json.Value, allocator, tc.arguments, .{})) |parsed| {
-                    defer parsed.deinit();
-                    if (parsed.value == .object) {
-                        try buf.appendSlice(allocator, tc.arguments);
-                    } else {
-                        try appendJsonString(allocator, &buf, tc.arguments);
-                    }
-                } else |_| {
+                // The check is a scanner pass, not a Value tree: the history is
+                // re-serialized on every turn, and a tree per call bills each
+                // argument byte several times over in agentic sessions.
+                if (isJsonObjectDocument(tc.arguments)) {
+                    try buf.appendSlice(allocator, tc.arguments);
+                } else {
                     try appendJsonString(allocator, &buf, tc.arguments);
                 }
                 try buf.appendSlice(allocator, "}}");
@@ -232,6 +230,74 @@ fn serializeMessagesJsonImpl(allocator: std.mem.Allocator, messages: []const Mes
     return buf.toOwnedSlice(allocator);
 }
 
+/// `s` is a complete JSON document whose root is an object — the same gate a
+/// `parseFromSlice(std.json.Value)` + `parsed.value == .object` check applied,
+/// without materializing the tree. `initCompleteInput` makes any trailing
+/// non-whitespace byte an error, matching `parseFromSlice`'s completeness.
+fn isJsonObjectDocument(s: []const u8) bool {
+    var stack: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack);
+    var sc = std.json.Scanner.initCompleteInput(fba.allocator(), s);
+    if ((sc.next() catch return false) != .object_begin) return false;
+    sc.skipUntilStackHeight(0) catch return false;
+    return (sc.next() catch return false) == .end_of_document;
+}
+
+/// Whether the serialized `tools` array already carries `description` AND
+/// `parameters` on every function it declares — the check
+/// `fillOptionalToolDefKeys` runs before rebuilding the tree. Mirrors it
+/// exactly: anything that is not an array of objects, an element that is not
+/// an object, or a `function` value that is not an object is skipped, and a
+/// `function` object missing either key means a fill is needed. Only the
+/// function-level keys are read; keys nested inside `parameters` do not count.
+fn toolDefsDeclareOptionalKeys(s: []const u8) bool {
+    var stack: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack);
+    var sc = std.json.Scanner.initCompleteInput(fba.allocator(), s);
+    if ((sc.next() catch return true) != .array_begin) return true;
+    var needed = false;
+    scan: while (true) {
+        switch (sc.peekNextTokenType() catch break :scan) {
+            .array_end => break :scan,
+            .object_begin => {
+                _ = sc.next() catch break :scan;
+                var has_description = false;
+                var has_parameters = false;
+                while (true) {
+                    const key = switch (sc.next() catch break :scan) {
+                        .object_end => break,
+                        .string => |k| k,
+                        else => break :scan,
+                    };
+                    if (std.mem.eql(u8, key, "function") and
+                        (sc.peekNextTokenType() catch break :scan) == .object_begin)
+                    {
+                        _ = sc.next() catch break :scan;
+                        while (true) {
+                            const fk = switch (sc.next() catch break :scan) {
+                                .object_end => break,
+                                .string => |k| k,
+                                else => break :scan,
+                            };
+                            has_description = has_description or std.mem.eql(u8, fk, "description");
+                            has_parameters = has_parameters or std.mem.eql(u8, fk, "parameters");
+                            sc.skipValue() catch break :scan;
+                        }
+                    } else {
+                        sc.skipValue() catch break :scan;
+                    }
+                }
+                if (!has_description or !has_parameters) {
+                    needed = true;
+                    break :scan;
+                }
+            },
+            else => sc.skipValue() catch break :scan,
+        }
+    }
+    return !needed;
+}
+
 /// Fill the OPTIONAL tool-definition keys a template may dump blindly.
 ///
 /// `description` is optional in OpenAI's function schema and a no-arg tool
@@ -247,6 +313,10 @@ fn serializeMessagesJsonImpl(allocator: std.mem.Allocator, messages: []const Mes
 /// and an empty-properties object is what a no-argument tool means. Neither
 /// invents a capability the client did not declare.
 pub fn fillOptionalToolDefKeys(allocator: std.mem.Allocator, tools_json: []const u8) !?[]u8 {
+    // A tool block that already declares both keys is the near-universal case —
+    // answer it from a scan, not the parse tree a request would otherwise pay
+    // on every turn.
+    if (toolDefsDeclareOptionalKeys(tools_json)) return null;
     // Own the intermediates: growing a parsed ObjectMap allocates OUTSIDE the
     // parse's arena, so mutating with the caller's allocator leaks unless the
     // caller happens to be an arena too. Only the returned bytes are theirs.
@@ -592,4 +662,95 @@ test "serializeMessagesJsonOpts: harmony gets \"\" for empty content, everyone e
     const lp = try std.json.parseFromSlice(std.json.Value, allocator, legacy, .{});
     defer lp.deinit();
     try testing.expect(lp.value.array.items[1].object.get("content").? == .null);
+}
+
+test "serializeMessagesJson: a non-object valid-JSON argument stays a string" {
+    // The object embed is only for `{...}` roots — an array, scalar or literal
+    // argument would render as garbage object syntax in the template's
+    // `arguments|items` read, so it keeps the escaped-string spelling.
+    const allocator = testing.allocator;
+    for ([_][]const u8{ "[1,2,3]", "\"already a string\"", "42", "true", "null" }) |args| {
+        const tool_calls = [_]ToolCall{
+            .{ .id = "call_1", .name = "shell", .arguments = args },
+        };
+        const messages = [_]Message{
+            .{ .role = "assistant", .content = "", .tool_calls = &tool_calls },
+        };
+        const result = try serializeMessagesJson(allocator, &messages);
+        defer allocator.free(result);
+        try testing.expect(std.mem.indexOf(u8, result, "\"arguments\":\"") != null);
+    }
+}
+
+test "serializeMessagesJson: arguments with trailing bytes or a truncated object stay a string" {
+    // `parseFromSlice` rejected a document with bytes after the root value and
+    // one that ends mid-object; the scanner gate must keep both as strings —
+    // embedding either would corrupt the serialized history itself.
+    const allocator = testing.allocator;
+    for ([_][]const u8{ "{\"a\":1} trailing", "{\"a\":1} {}", "{\"a\":", "{ \"a\": 1", "  " }) |args| {
+        const tool_calls = [_]ToolCall{
+            .{ .id = "call_1", .name = "shell", .arguments = args },
+        };
+        const messages = [_]Message{
+            .{ .role = "assistant", .content = "", .tool_calls = &tool_calls },
+        };
+        const result = try serializeMessagesJson(allocator, &messages);
+        defer allocator.free(result);
+        try testing.expect(std.mem.indexOf(u8, result, "\"arguments\":\"") != null);
+    }
+}
+
+test "serializeMessagesJson: a nested object argument embeds verbatim" {
+    const allocator = testing.allocator;
+    const args = "{\"outer\":{\"inner\":[1,{\"deep\":null}]},\"tail\":[]}";
+    const tool_calls = [_]ToolCall{
+        .{ .id = "call_1", .name = "edit", .arguments = args },
+    };
+    const messages = [_]Message{
+        .{ .role = "assistant", .content = "", .tool_calls = &tool_calls },
+    };
+    const result = try serializeMessagesJson(allocator, &messages);
+    defer allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "\"arguments\":") != null);
+    try testing.expect(std.mem.indexOf(u8, result, args) != null);
+}
+
+test "fillOptionalToolDefKeys: a complete tools array returns null untouched" {
+    const allocator = testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"a","description":"d","parameters":{"type":"object","properties":{"x":{"description":"nested"}}}}},
+        \\{"type":"function","function":{"name":"b","description":"","parameters":{}}}]
+    ;
+    try testing.expect(try fillOptionalToolDefKeys(allocator, tools) == null);
+}
+
+test "fillOptionalToolDefKeys: missing keys are filled, nested keys do not count" {
+    const allocator = testing.allocator;
+    // `description` nested inside `parameters` is a property key, not the
+    // function's own — the top level still needs its defaults.
+    const tools =
+        \\[{"type":"function","function":{"name":"a","parameters":{"type":"object","properties":{"x":{"description":"nested"}}}}},
+        \\{"type":"function","function":{"name":"b","description":"has it"}},
+        \\{"not":"a function element"},42,"str"]
+    ;
+    const filled = (try fillOptionalToolDefKeys(allocator, tools)).?;
+    defer allocator.free(filled);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, filled, .{});
+    defer parsed.deinit();
+    const fns = parsed.value.array;
+    const fa = fns.items[0].object.get("function").?.object;
+    try testing.expectEqualStrings("", fa.get("description").?.string);
+    const fb = fns.items[1].object.get("function").?.object;
+    try testing.expectEqualStrings("has it", fb.get("description").?.string);
+    try testing.expectEqualStrings("object", fb.get("parameters").?.object.get("type").?.string);
+    try testing.expect(fb.get("parameters").?.object.get("properties").? == .object);
+}
+
+test "fillOptionalToolDefKeys: non-array, invalid and function-less inputs return null" {
+    const allocator = testing.allocator;
+    try testing.expect(try fillOptionalToolDefKeys(allocator, "{\"tools\":1}") == null);
+    try testing.expect(try fillOptionalToolDefKeys(allocator, "not json") == null);
+    try testing.expect(try fillOptionalToolDefKeys(allocator, "[{\"type\":\"function\"}]") == null);
+    try testing.expect(try fillOptionalToolDefKeys(allocator, "[{\"function\":5}]") == null);
+    try testing.expect(try fillOptionalToolDefKeys(allocator, "[]") == null);
 }
