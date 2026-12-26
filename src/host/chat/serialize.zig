@@ -261,6 +261,7 @@ fn toolDefsDeclareOptionalKeys(s: []const u8) bool {
             .array_end => break :scan,
             .object_begin => {
                 _ = sc.next() catch break :scan;
+                var saw_function = false;
                 var has_description = false;
                 var has_parameters = false;
                 while (true) {
@@ -272,6 +273,7 @@ fn toolDefsDeclareOptionalKeys(s: []const u8) bool {
                     if (std.mem.eql(u8, key, "function") and
                         (sc.peekNextTokenType() catch break :scan) == .object_begin)
                     {
+                        saw_function = true;
                         _ = sc.next() catch break :scan;
                         while (true) {
                             const fk = switch (sc.next() catch break :scan) {
@@ -287,7 +289,7 @@ fn toolDefsDeclareOptionalKeys(s: []const u8) bool {
                         sc.skipValue() catch break :scan;
                     }
                 }
-                if (!has_description or !has_parameters) {
+                if (saw_function and (!has_description or !has_parameters)) {
                     needed = true;
                     break :scan;
                 }
