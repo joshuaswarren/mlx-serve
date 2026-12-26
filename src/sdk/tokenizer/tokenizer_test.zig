@@ -49,6 +49,27 @@ test "metaspaceFromPreTokenizer: Metaspace sets prepend+split, Split/ByteLevel d
     try testing.expectEqual(MetaspaceOpts{}, metaspaceFromPreTokenizer(p3.value));
 }
 
+test "encodeSentencePiece: a text merged word by word has the ids of the text merged whole" {
+    const a = testing.allocator;
+    var tok = try parseTokenizerContent(testing.io, a,
+        \\{"model":{"type":"BPE","vocab":{"▁":0,"a":1,"b":2,">":3,"▁▁":4,"▁a":5,">▁a":6,"▁ab":7,"":8},
+        \\"merges":[["▁","▁"],["▁","a"],[">","▁a"],["▁a","b"],["","▁a"]]}}
+    );
+    defer tok.deinit();
+    try testing.expect(!tok.metaspace_glue.isSet('a') and tok.metaspace_glue.isSet('>'));
+    var buf: [6]u8 = undefined;
+    for (1..buf.len + 1) |len| for (0..std.math.pow(usize, 4, len)) |n| {
+        for (buf[0..len], 0..) |*c, i| c.* = "ab> "[n / std.math.pow(usize, 4, i) % 4];
+        const spelled = try std.mem.replaceOwned(u8, a, buf[0..len], " ", "▁");
+        defer a.free(spelled);
+        const whole = try tok.bpeMerge(a, spelled);
+        defer a.free(whole);
+        const words = try tok.encodeSentencePiece(a, buf[0..len], true);
+        defer a.free(words);
+        try testing.expectEqualSlices(u32, whole, words);
+    };
+}
+
 test "encodeSentencePiece: Metaspace prepends ▁ once and splits pieces at ▁ before BPE" {
     const allocator = testing.allocator;
     var vocab = std.StringHashMap(u32).init(allocator);

@@ -16,6 +16,9 @@ const byteTokenValue = @import("load.zig").byteTokenValue;
 const flushByteRun = @import("load.zig").flushByteRun;
 const nfc = @import("nfc.zig");
 
+/// ▁ (U+2581), a SentencePiece vocabulary's space.
+const metaspace = "\xe2\x96\x81";
+
 pub const TokenizerType = enum { sentencepiece_bpe, byte_level_bpe, wordpiece };
 
 /// An added token flagged `special: true` in tokenizer.json.
@@ -137,6 +140,8 @@ pub const Tokenizer = struct {
     merge_ranks: std.HashMap(MergePair, u32, MergePairContext, std.hash_map.default_max_load_percentage),
     /// `merge_ranks` keyed on the halves' ids, with the merged token's id (`buildIdMerges`); null: merges run on strings.
     id_merges: ?std.HashMapUnmanaged(u64, IdMerge, IdPairContext, std.hash_map.default_max_load_percentage) = null,
+    /// Bytes after which some merge joins a ▁ (`buildIdMerges`). After any other byte a ▁ starts a word that merges alone.
+    metaspace_glue: std.StaticBitSet(256) = .full,
     allocator: std.mem.Allocator,
     /// Special tokens (string -> id)
     special_tokens: std.StringHashMap(u32),
@@ -329,6 +334,7 @@ pub const Tokenizer = struct {
         var m: std.HashMapUnmanaged(u64, IdMerge, IdPairContext, std.hash_map.default_max_load_percentage) = .empty;
         errdefer m.deinit(self.allocator);
         try m.ensureTotalCapacity(self.allocator, self.merge_ranks.count());
+        var glue: std.StaticBitSet(256) = .empty;
         var buf: [512]u8 = undefined;
         var it = self.merge_ranks.iterator();
         while (it.next()) |e| {
@@ -342,8 +348,10 @@ pub const Tokenizer = struct {
             const got = m.getOrPutAssumeCapacity(@as(u64, l.?) << 32 | r.?);
             if (got.found_existing) return m.deinit(self.allocator);
             got.value_ptr.* = .{ .rank = e.value_ptr.*, .id = id };
+            if (std.mem.startsWith(u8, e.key_ptr.right, metaspace)) glue.set(buf[e.key_ptr.left.len -| 1]);
         }
         self.id_merges = m;
+        if (!self.ignore_merges and self.vocab.contains(metaspace)) self.metaspace_glue = glue;
     }
 
     pub const MergePairContext = struct {
@@ -768,7 +776,7 @@ pub const Tokenizer = struct {
         var normalized: std.ArrayList(u8) = .empty;
         defer normalized.deinit(allocator);
 
-        const sep = "\xe2\x96\x81";
+        const sep = metaspace;
         const prepend = switch (self.metaspace_prepend) {
             .never => false,
             .first => at_start,
@@ -785,12 +793,12 @@ pub const Tokenizer = struct {
             }
         }
 
-        if (!self.metaspace_split) return self.bpeMerge(allocator, normalized.items);
-
         // Metaspace `split: true` = SplitDelimiterBehavior::MergedWithNext on
         // ▁: every piece starts at a ▁ (a run of ▁ yields lone "▁" pieces) and
-        // BPE never merges across pieces. Each piece merges into its own list
-        // (an unk fuses only within its piece), the buffers reused across pieces.
+        // BPE never merges across pieces. Without it a piece starts only at a ▁
+        // that no merge joins to the byte before it, which gives the same ids.
+        // Each piece merges into its own list (an unk fuses only within its
+        // piece), the buffers reused across pieces.
         var scratch: BpeScratch = .{};
         defer scratch.deinit(allocator);
         var piece_ids: std.ArrayList(u32) = .empty;
@@ -801,7 +809,7 @@ pub const Tokenizer = struct {
         var start: usize = 0;
         var i: usize = if (std.mem.startsWith(u8, n, sep)) sep.len else 0;
         while (i <= n.len) {
-            const at_sep = i + sep.len <= n.len and std.mem.eql(u8, n[i .. i + sep.len], sep);
+            const at_sep = std.mem.startsWith(u8, n[i..], sep) and (self.metaspace_split or !self.metaspace_glue.isSet(n[i - 1]));
             if (i == n.len or at_sep) {
                 if (i > start) {
                     piece_ids.clearRetainingCapacity();
