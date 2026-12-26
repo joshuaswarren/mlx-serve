@@ -542,9 +542,14 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
     try vocab.ensureTotalCapacity(@intCast(vocab_obj.count()));
     try id_to_token.ensureTotalCapacity(@intCast(vocab_obj.count()));
     sw = io_util.Stopwatch.init(io);
+    const wordpiece_bounds = if (tok_type == .wordpiece) try allocator.create(Tokenizer.WordPieceBounds) else null;
+    errdefer if (wordpiece_bounds) |bounds| allocator.destroy(bounds);
+    if (wordpiece_bounds) |bounds| bounds.* = .{};
+
     var vit = vocab_obj.iterator();
     while (vit.next()) |entry| {
         const key = slabCopy(string_slab, &slab_pos, entry.key_ptr.*);
+        if (wordpiece_bounds) |bounds| bounds.add(key);
         const id: u32 = @intCast(entry.value_ptr.integer);
         try vocab.put(key, id);
         try id_to_token.put(id, key);
@@ -604,6 +609,7 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
                 }
             }
             if (!vocab.contains(content_str)) {
+                if (wordpiece_bounds) |bounds| bounds.add(content_str);
                 try vocab.put(content_str, id);
                 try id_to_token.put(id, content_str);
             }
@@ -653,6 +659,7 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
         .byte_fallback = if (model_obj.get("byte_fallback")) |v| v == .bool and v.bool else false,
         .ignore_merges = if (model_obj.get("ignore_merges")) |v| v == .bool and v.bool else false,
         .wordpiece_max_chars = if (model_obj.get("max_input_chars_per_word")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 100) else 100,
+        .wordpiece_bounds = wordpiece_bounds,
         .fuse_unk = if (model_obj.get("fuse_unk")) |v| v == .bool and v.bool else false,
         .unk_id = if (model_obj.get("unk_token")) |v| (if (v == .string) vocab.get(v.string) else null) else null,
         .byte_fallback_decode = if (root.get("decoder")) |d| decoderHasByteFallback(d) else false,

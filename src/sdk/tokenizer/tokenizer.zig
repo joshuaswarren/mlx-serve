@@ -168,8 +168,9 @@ pub const Tokenizer = struct {
     /// Tiktoken / Tekken rank-based BPE: adjacent symbols merge iff their concatenation is in `vocab`,
     /// ordered by ascending vocab token id (needs no `merge_ranks` table).
     rank_bpe: bool = false,
-    /// HF WordPiece `max_input_chars_per_word`: a longer word is one `[UNK]` (the greedy match is cubic in its length).
+    /// HF WordPiece `max_input_chars_per_word`: a longer word is one `[UNK]`.
     wordpiece_max_chars: usize = 100,
+    wordpiece_bounds: ?*const WordPieceBounds = null,
     unk_id: ?u32 = null,
     /// tokenizer.json decoder carries `ByteFallback`: runs of `<0xNN>`
     /// tokens decode as the bytes they spell (U+FFFD per byte when the run
@@ -380,6 +381,7 @@ pub const Tokenizer = struct {
 
     pub fn deinit(self: *Tokenizer) void {
         if (self.id_merges) |*m| m.deinit(self.allocator);
+        if (self.wordpiece_bounds) |bounds| self.allocator.destroy(bounds);
         // Map keys/values either point into `string_slab` (freed in one shot)
         // or were duped per entry when no slab is held (test constructors).
         if (self.flagged_specials.len > 0) self.allocator.free(self.flagged_specials);
@@ -953,78 +955,80 @@ pub const Tokenizer = struct {
 
     // ── WordPiece (BERT) ──
 
+    pub const WordPieceBounds = struct {
+        initial: [256]usize = @splat(0),
+        continuation: [256]usize = @splat(0),
+
+        pub fn add(self: *WordPieceBounds, token: []const u8) void {
+            if (token.len == 0) return;
+            if (token.len > 2 and std.mem.startsWith(u8, token, "##")) {
+                const max = &self.continuation[token[2]];
+                max.* = @max(max.*, token.len - 2);
+            } else {
+                const max = &self.initial[token[0]];
+                max.* = @max(max.*, token.len);
+            }
+        }
+    };
+
     fn encodeWordPiece(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
         var result = std.ArrayList(u32).empty;
         errdefer result.deinit(allocator);
 
-        // Lowercase
-        var lower = std.ArrayList(u8).empty;
-        defer lower.deinit(allocator);
-        for (text) |c| {
-            try lower.append(allocator, if (c >= 'A' and c <= 'Z') c + 32 else c);
-        }
-
-        // Split on whitespace and punctuation
-        var words = std.ArrayList([]const u8).empty;
-        defer words.deinit(allocator);
-
-        var start: usize = 0;
-        var i: usize = 0;
-        while (i < lower.items.len) {
-            const c = lower.items[i];
-            if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
-                if (i > start) try words.append(allocator, lower.items[start..i]);
-                i += 1;
-                start = i;
-            } else if (isPunct(c)) {
-                if (i > start) try words.append(allocator, lower.items[start..i]);
-                try words.append(allocator, lower.items[i .. i + 1]);
-                i += 1;
-                start = i;
-            } else {
-                i += 1;
-            }
-        }
-        if (start < lower.items.len) try words.append(allocator, lower.items[start..]);
+        const lower = try allocator.alloc(u8, text.len);
+        defer allocator.free(lower);
+        _ = std.ascii.lowerString(lower, text);
 
         const unk_id = self.vocab.get("[UNK]") orelse 0;
-
-        // WordPiece: greedy longest-match with ## prefix
         var candidate = std.ArrayList(u8).empty;
         defer candidate.deinit(allocator);
-        for (words.items) |word| {
-            if ((std.unicode.utf8CountCodepoints(word) catch word.len) > self.wordpiece_max_chars) {
-                try result.append(allocator, unk_id);
-                continue;
-            }
-            var pos: usize = 0;
-            while (pos < word.len) {
-                var end: usize = word.len;
-                var found = false;
-                while (end > pos) {
-                    // Build candidate: "##substr" for continuations, "substr" for first piece
-                    candidate.clearRetainingCapacity();
-                    if (pos > 0) try candidate.appendSlice(allocator, "##");
-                    try candidate.appendSlice(allocator, word[pos..end]);
 
-                    if (self.vocab.get(candidate.items)) |id| {
-                        try result.append(allocator, id);
-                        pos = end;
-                        found = true;
-                        break;
-                    }
-                    // Shrink by one UTF-8 character from the end
-                    end -= 1;
-                    while (end > pos and (word[end] & 0xC0) == 0x80) end -= 1;
-                }
-                if (!found) {
-                    try result.append(allocator, unk_id);
-                    break;
-                }
-            }
+        var start: usize = 0;
+        for (lower, 0..) |c, i| {
+            const punct = isPunct(c);
+            if (!punct and c != ' ' and c != '\t' and c != '\n' and c != '\r') continue;
+            if (i > start) try self.appendWordPiece(allocator, lower[start..i], unk_id, &candidate, &result);
+            if (punct) try self.appendWordPiece(allocator, lower[i .. i + 1], unk_id, &candidate, &result);
+            start = i + 1;
         }
-
+        if (start < lower.len) try self.appendWordPiece(allocator, lower[start..], unk_id, &candidate, &result);
         return result.toOwnedSlice(allocator);
+    }
+
+    fn appendWordPiece(self: *const Tokenizer, allocator: std.mem.Allocator, word: []const u8, unk_id: u32, candidate: *std.ArrayList(u8), result: *std.ArrayList(u32)) !void {
+        if (word.len > self.wordpiece_max_chars and
+            (std.unicode.utf8CountCodepoints(word) catch word.len) > self.wordpiece_max_chars)
+            return result.append(allocator, unk_id);
+
+        var pos: usize = 0;
+        next_piece: while (pos < word.len) {
+            const prefix: usize = if (pos == 0) 0 else 2;
+            const max_bytes = if (self.wordpiece_bounds) |bounds|
+                (if (pos == 0) bounds.initial[word[pos]] else bounds.continuation[word[pos]])
+            else
+                word.len;
+            var end = pos + @min(word.len - pos, max_bytes);
+            while (end < word.len and end > pos and (word[end] & 0xC0) == 0x80) end -= 1;
+            if (end == pos) break;
+
+            const key = if (prefix == 0) word[0..end] else blk: {
+                try candidate.resize(allocator, prefix + end - pos);
+                candidate.items[0..2].* = "##".*;
+                @memcpy(candidate.items[2..], word[pos..end]);
+                break :blk candidate.items;
+            };
+            while (end > pos) {
+                if (self.vocab.get(key[0 .. prefix + end - pos])) |id| {
+                    try result.append(allocator, id);
+                    pos = end;
+                    continue :next_piece;
+                }
+                end -= 1;
+                while (end > pos and (word[end] & 0xC0) == 0x80) end -= 1;
+            }
+            break;
+        }
+        if (pos < word.len) try result.append(allocator, unk_id);
     }
 
     fn decodeWordPiece(self: *const Tokenizer, allocator: std.mem.Allocator, ids: []const u32) ![]u8 {
