@@ -160,6 +160,20 @@ pub fn fusedQkNormRope(
     return .{ oq, ok };
 }
 
+fn ropeProbe(rd: c_int, slots: c_int, rows: c_int, allocator: std.mem.Allocator) !mlx.mlx_array {
+    const n: usize = @intCast(rd);
+    const count: usize = @intCast(slots * rows);
+    const buf = try allocator.alloc(f32, n * count);
+    defer allocator.free(buf);
+    for (0..count) |i| {
+        const row = buf[i * n ..][0..n];
+        @memset(row[0 .. n / 2], 1.0);
+        @memset(row[n / 2 ..], 0.0);
+    }
+    const shape = [_]c_int{ slots, 1, rows, rd };
+    return mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32);
+}
+
 /// Extract the exact cos|sin row the stock RoPE kernel computes at `offset`:
 /// a [1,1,1,rd] f32 probe with ones in the first half rotates to
 /// [cos(theta_p) | sin(theta_p)] — the same floats, not a re-derivation (the
@@ -196,13 +210,7 @@ pub fn ropeAngleRows(
     mscale: f32,
     scale: f32,
 ) !mlx.mlx_array {
-    const n: usize = @intCast(rd);
-    const nrows: usize = @intCast(rows);
-    const buf = try allocator.alloc(f32, n * nrows);
-    defer allocator.free(buf);
-    for (buf, 0..) |*v, i| v.* = if ((i % n) < n / 2) 1.0 else 0.0;
-    const shape = [_]c_int{ 1, 1, rows, rd };
-    const probe = mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32);
+    const probe = try ropeProbe(rd, 1, rows, allocator);
     defer _ = mlx.mlx_array_free(probe);
     var rotated = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rotated);
@@ -259,13 +267,7 @@ pub fn ropeAngleRowsDynScaled(
     mscale: f32,
     scale: f32,
 ) !mlx.mlx_array {
-    const n: usize = @intCast(rd);
-    const total: usize = @intCast(slots * rows);
-    const buf = try allocator.alloc(f32, n * total);
-    defer allocator.free(buf);
-    for (buf, 0..) |*v, i| v.* = if ((i % n) < n / 2) 1.0 else 0.0;
-    const shape = [_]c_int{ slots, 1, rows, rd };
-    const probe = mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32);
+    const probe = try ropeProbe(rd, slots, rows, allocator);
     defer _ = mlx.mlx_array_free(probe);
     var rotated = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rotated);
@@ -294,7 +296,7 @@ test "rope angle rows dyn: per-slot rows match the scalar table" {
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const a = std.testing.allocator;
-    const rd: c_int = 64;
+    const rd = 64;
     const base = mlx.mlx_optional_float{ .value = 10000.0, .has_value = true };
     const no_freqs = mlx.mlx_array{ .ctx = null };
     const offs = [_]i32{ 7, 4091 };
@@ -309,12 +311,19 @@ test "rope angle rows dyn: per-slot rows match the scalar table" {
         defer _ = mlx.mlx_array_free(dyn);
         const got = try host.read(a, dyn, s);
         defer a.free(got);
-        for ([_]i32{ 7, 4091 }, 0..) |off, i| {
-            const ref = try ropeAngleRows(s, rd, base, no_freqs, off, @intCast(rows), a, mscale, 1.0);
-            defer _ = mlx.mlx_array_free(ref);
-            const want = try host.read(a, ref, s);
-            defer a.free(want);
-            try std.testing.expectEqualSlices(f64, want, got[i * rows * 64 ..][0 .. rows * 64]);
+        for (offs, 0..) |off, i| {
+            const scalar = try ropeAngleRows(s, rd, base, no_freqs, off, @intCast(rows), a, mscale, 1.0);
+            defer _ = mlx.mlx_array_free(scalar);
+            const scalar_rows = try host.read(a, scalar, s);
+            defer a.free(scalar_rows);
+            for (0..rows) |j| {
+                const ref = try ropeAngleRows(s, rd, base, no_freqs, off + @as(i32, @intCast(j)), 1, a, mscale, 1.0);
+                defer _ = mlx.mlx_array_free(ref);
+                const want = try host.read(a, ref, s);
+                defer a.free(want);
+                try std.testing.expectEqualSlices(f64, want, scalar_rows[j * rd ..][0..rd]);
+                try std.testing.expectEqualSlices(f64, want, got[(i * rows + j) * rd ..][0..rd]);
+            }
         }
     }
 }
