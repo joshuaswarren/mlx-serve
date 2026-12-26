@@ -19,29 +19,38 @@ const S_COUNT = 19 * V_COUNT * T_COUNT;
 pub fn normalize(a: std.mem.Allocator, s: []const u8) !?[]u8 {
     var at = firstAt(s, 0, true) orelse return null;
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
+    defer out.deinit(a);
+    var cps: std.ArrayList(u21) = .empty;
+    defer cps.deinit(a);
     var copied: usize = 0;
     while (true) {
         const start = at -| 1;
         const end = firstAt(s, at, false) orelse s.len;
-        if (!std.unicode.utf8ValidateSlice(s[start..end])) {
-            out.deinit(a);
-            return null;
-        }
-        if (try normalizeWhole(a, s[start..end])) |n| {
-            defer a.free(n);
+        const view = std.unicode.Utf8View.init(s[start..end]) catch return null;
+        cps.clearRetainingCapacity();
+        var it = view.iterator();
+        while (it.nextCodepoint()) |cp| try decompose(a, &cps, cp);
+        reorder(cps.items);
+        const normalized = cps.items[0..compose(cps.items)];
+        if (!matches(view, normalized)) {
             try out.appendSlice(a, s[copied..start]);
-            try out.appendSlice(a, n);
+            for (normalized) |cp| {
+                var buf: [4]u8 = undefined;
+                try out.appendSlice(a, buf[0..try std.unicode.utf8Encode(cp, &buf)]);
+            }
             copied = end;
         }
         at = firstAt(s, end, true) orelse break;
     }
-    if (copied == 0) {
-        out.deinit(a);
-        return null;
-    }
+    if (copied == 0) return null;
     try out.appendSlice(a, s[copied..]);
     return try out.toOwnedSlice(a);
+}
+
+fn matches(view: std.unicode.Utf8View, cps: []const u21) bool {
+    var it = view.iterator();
+    for (cps) |cp| if (it.nextCodepoint() != cp) return false;
+    return it.nextCodepoint() == null;
 }
 
 /// The first index from `from` whose byte is non-ASCII (`high`) or ASCII (`!high`), sixteen bytes a compare.
@@ -194,6 +203,12 @@ test "nfc: composes, reorders marks, splits precomposed + mark, keeps exclusions
     // NFC already, ASCII, invalid UTF-8: unchanged, nothing allocated.
     for ([_][]const u8{ "déjà vu", "plain ascii", "한국어", "\xff\xfe" }) |s|
         try std.testing.expect((try normalize(a, s)) == null);
+}
+
+test "nfc: repeated NFC spans share one scratch allocation" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    const input = "déjà vu, Ångström, 한국어 and déjà vu";
+    try std.testing.expect((try normalize(failing.allocator(), input)) == null);
 }
 
 test "nfc: no composition takes an ASCII second, and ASCII has class 0 and no decomposition" {
