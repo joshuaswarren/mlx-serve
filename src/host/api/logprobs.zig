@@ -40,6 +40,7 @@ pub const StreamLogprobs = struct {
     /// stream's own buffering, not a hold, so its token still counts.
     bytes_sent: usize = 0,
     carry: usize = 0,
+    sent_cursor: SentTokenCursor = .{},
     entries: std.ArrayList(request_mod.LogprobResult) = .empty,
     /// Scratch a token decodes into for its length; capacity survives across notes.
     scratch: std.ArrayList(u8) = .empty,
@@ -136,7 +137,8 @@ pub const StreamLogprobs = struct {
         // An id with no entry yet (or the reverse) is a partially published
         // token — hold it for the next chunk rather than shipping a half pair;
         // so is one whose bytes a stop-string hold has not released.
-        const avail = @min(@min(self.ids.items.len, self.entries.items.len), sentTokens(self.lens.items, self.bytes_sent + self.carry));
+        const sent_count = self.sent_cursor.countThrough(self.lens.items, self.bytes_sent + self.carry);
+        const avail = @min(self.ids.items.len, self.entries.items.len, sent_count);
         if (avail <= self.emitted) return null;
         const ids = self.ids.items[self.emitted..avail];
         const lps = self.entries.items[self.emitted..avail];
@@ -150,15 +152,26 @@ pub const StreamLogprobs = struct {
     }
 };
 
-/// How many leading tokens of `lens` are wholly inside the first `bytes_sent` bytes.
-fn sentTokens(lens: []const usize, bytes_sent: usize) usize {
-    var acc: usize = 0;
-    for (lens, 0..) |len, i| {
-        if (acc + len > bytes_sent) return i;
-        acc += len;
+/// Boundary in the append-only token lengths, independent of which logprobs have arrived.
+const SentTokenCursor = struct {
+    tokens: usize = 0,
+    bytes: usize = 0,
+
+    fn countThrough(self: *SentTokenCursor, lens: []const usize, limit: usize) usize {
+        // The UTF-8 carry is provisional, so the effective byte limit can retreat.
+        while (self.bytes > limit) {
+            self.tokens -= 1;
+            self.bytes -= lens[self.tokens];
+        }
+        while (self.tokens < lens.len) {
+            const len = lens[self.tokens];
+            if (len > limit - self.bytes) break;
+            self.bytes += len;
+            self.tokens += 1;
+        }
+        return self.tokens;
     }
-    return lens.len;
-}
+};
 
 /// A logprob as a JSON number: JSON has no NaN or infinity, so NaN is `null` and -inf OpenAI's -9999.
 fn jsonLogprob(num: *[48]u8, v: f32) []const u8 {
@@ -396,13 +409,57 @@ fn tokenLogprobJson(allocator: std.mem.Allocator, tok: *const Tokenizer, id: u32
 }
 
 test "stream logprobs: a token whose bytes a stop hold keeps back waits for its chunk" {
-    const lens = [_]usize{ 2, 3, 0, 4 };
-    try std.testing.expectEqual(@as(usize, 0), sentTokens(&lens, 1));
-    try std.testing.expectEqual(@as(usize, 1), sentTokens(&lens, 2));
-    try std.testing.expectEqual(@as(usize, 1), sentTokens(&lens, 4));
-    try std.testing.expectEqual(@as(usize, 3), sentTokens(&lens, 5));
-    try std.testing.expectEqual(@as(usize, 4), sentTokens(&lens, 9));
-    try std.testing.expectEqual(@as(usize, 4), sentTokens(&lens, 50));
+    const lens = [_]usize{ 2, 3, 0, 4, 0 };
+    var cursor: SentTokenCursor = .{};
+    try std.testing.expectEqual(@as(usize, 0), cursor.countThrough(lens[0..1], 1));
+    try std.testing.expectEqual(@as(usize, 1), cursor.countThrough(lens[0..2], 2));
+    try std.testing.expectEqual(@as(usize, 1), cursor.countThrough(&lens, 4));
+    try std.testing.expectEqual(@as(usize, 3), cursor.countThrough(&lens, 5));
+    try std.testing.expectEqual(@as(usize, 5), cursor.countThrough(&lens, 9));
+    try std.testing.expectEqual(@as(usize, 3), cursor.countThrough(&lens, 5));
+    try std.testing.expectEqual(@as(usize, 1), cursor.countThrough(&lens, 4));
+    try std.testing.expectEqual(@as(usize, 0), cursor.countThrough(&lens, 1));
+    try std.testing.expectEqual(@as(usize, 5), cursor.countThrough(&lens, 9));
+}
+
+test "stream logprobs: carry withdrawal does not release an entry published later" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+    defer tok.deinit();
+    for ([_][]const u8{ "ab", "", "cde" }, 1..) |text, id| {
+        const owned = try a.dupe(u8, text);
+        try tok.id_to_token.put(@intCast(id), owned);
+        try tok.vocab.put(owned, @intCast(id));
+    }
+    const stream = try Stream.create(a, std.testing.io);
+    defer stream.release();
+    var lp: StreamLogprobs = .{ .allocator = a, .tok = &tok, .stream = stream, .enabled = true };
+    defer lp.deinit();
+
+    for (1..4) |id| try lp.note(@intCast(id));
+    for (1..3) |id| stream.pushTokenWithLogprob(@intCast(id), .{ .token_logprob = -1, .top_logprobs = &.{} });
+
+    lp.sent(1, 0);
+    try std.testing.expectEqual(null, try lp.take());
+    lp.sent(1, 0);
+    const first = (try lp.take()) orelse return error.TestUnexpectedResult;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, first, .{});
+    defer parsed.deinit();
+    const entries = parsed.value.object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqualStrings("ab", entries[0].object.get("token").?.string);
+    try std.testing.expectEqualStrings("", entries[1].object.get("token").?.string);
+
+    lp.sent(0, 3);
+    try std.testing.expectEqual(null, try lp.take());
+    stream.pushTokenWithLogprob(3, .{ .token_logprob = -2, .top_logprobs = &.{} });
+    lp.sent(0, 0);
+    try std.testing.expectEqual(null, try lp.take());
+    lp.sent(3, 0);
+    const last = (try lp.take()) orelse return error.TestUnexpectedResult;
+    const expected = "{\"content\":[{\"token\":\"cde\",\"logprob\":-2.000000,\"bytes\":[99,100,101],\"top_logprobs\":[]}]}";
+    try std.testing.expectEqualStrings(expected, last);
+    try std.testing.expectEqual(null, try lp.take());
 }
 
 test "formatCompletionsLogprobs: an echoed prompt's first token carries null, the rest shift by one" {
