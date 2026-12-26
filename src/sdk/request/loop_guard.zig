@@ -3,7 +3,6 @@ const std = @import("std");
 const testing = std.testing;
 const lastSite = @import("../util/token_scan.zig").lastSite;
 
-
 /// Max cycle length (in tokens) scanned by `isDegenerateTailLoop`, and how many
 /// identical repetitions of that cycle count as "stuck". A real answer — prose,
 /// code, a markdown table — essentially never repeats an identical ≤8-token
@@ -95,13 +94,13 @@ fn DistinctSet(comptime cap: usize) type {
 
 /// The three-ratio judgement over ONE window-sized span. Split out so the trim
 /// search can slide the same window backwards without re-deriving the rule.
-fn nearRepeatWindowIsDegenerate(window: []const u32) bool {
-    // Load factor 0.5 keeps the linear probe short even when every entry is
-    // distinct (the healthy case, which is also the hot one).
+fn nearRepeatWindowIsDegenerate(window: *const [near_repeat_window]u32) bool {
+    const max_distinct_tokens: usize = @intFromFloat(near_repeat_max_token_ratio * near_repeat_window);
     var toks = DistinctSet(near_repeat_window * 2){};
-    for (window) |t| _ = toks.insert(t);
-    const token_ratio = @as(f32, @floatFromInt(toks.n)) / @as(f32, @floatFromInt(window.len));
-    if (token_ratio > near_repeat_max_token_ratio) return false;
+    // The distinct count can only increase, so a healthy window can exit mid-scan.
+    for (window) |t| {
+        if (toks.insert(t) and toks.n > max_distinct_tokens) return false;
+    }
 
     var grams = DistinctSet(near_repeat_window * 2){};
     var i: usize = 0;
@@ -202,7 +201,7 @@ fn gramHash(gram: []const u32) u64 {
 /// tail, so cost is independent of total generated length.
 pub fn isNearRepeatTailLoop(tokens: []const u32) bool {
     if (tokens.len < near_repeat_window) return false;
-    return nearRepeatWindowIsDegenerate(tokens[tokens.len - near_repeat_window ..]);
+    return nearRepeatWindowIsDegenerate(tokens[tokens.len - near_repeat_window ..][0..near_repeat_window]);
 }
 
 /// How far back the near-repeat trim search steps, and how far it may reach.
@@ -292,8 +291,8 @@ pub fn degenerateTail(tokens: []const u32, fresh: usize) ?DegenerateTail {
 
 /// The near-repeat tier's verdict: where the degenerate span starts, or null.
 fn nearRepeatStart(tokens: []const u32) ?usize {
-    if (tokens.len < near_repeat_window) return null;
-    if (!nearRepeatWindowIsDegenerate(tokens[tokens.len - near_repeat_window ..])) return null;
+    if (tokens.len < near_repeat_min_span) return null;
+    if (!isNearRepeatTailLoop(tokens)) return null;
 
     // Slide the window back while it keeps convicting. A restatement loop
     // that has run for 3000 tokens is degenerate for all 3000 — trimming only
@@ -305,7 +304,7 @@ fn nearRepeatStart(tokens: []const u32) ?usize {
         0;
     while (start >= floor + near_repeat_step) {
         const cand = start - near_repeat_step;
-        if (!nearRepeatWindowIsDegenerate(tokens[cand .. cand + near_repeat_window])) break;
+        if (!nearRepeatWindowIsDegenerate(tokens[cand..][0..near_repeat_window])) break;
         start = cand;
     }
     // A file of near-identical rows (a lazy tile map, a zero-heavy table)
@@ -339,7 +338,6 @@ pub fn isDegenerateTailLoopRange(tokens: []const u32, min_period: usize, max_per
 }
 
 // ── tests ──
-
 
 test "isDegenerateTailLoop catches a repeated channel-opener cycle" {
     const P = degenerate_loop_max_period;
@@ -604,6 +602,19 @@ test "degenerateTail: the exact tier reports its tier and keeps ONE cycle" {
     try testing.expectEqualSlices(u32, &[_]u32{ 7, 8, 9, 10, 101, 102, 103 }, ids.items[0..d.start]);
 }
 
+test "isNearRepeatTailLoop accepts 122 distinct tokens but rejects 123" {
+    var ids: [near_repeat_window]u32 = undefined;
+    for (&ids, 0..) |*t, i| t.* = @intCast(i % 122);
+    try testing.expect(isNearRepeatTailLoop(&ids));
+    // Introduce the extra token at either end of the same window.
+    for ([_]usize{ 0, ids.len - 1 }) |i| {
+        const old = ids[i];
+        ids[i] = 122;
+        try testing.expect(!isNearRepeatTailLoop(&ids));
+        ids[i] = old;
+    }
+}
+
 test "degenerateTail: the trim start walks back PAST the near-repeat window" {
     const al = testing.allocator;
     // The near-repeat tier judges the last 1024 tokens, but a restatement
@@ -633,6 +644,11 @@ test "degenerateTail: the trim start walks back PAST the near-repeat window" {
 
     var ids = std.ArrayList(u32).empty;
     defer ids.deinit(al);
+    try testing.expect(isNearRepeatTailLoop(loop.items[0 .. near_repeat_min_span - 1]));
+    try testing.expect(degenerateTail(loop.items[0 .. near_repeat_min_span - 1], 1) == null);
+    const first = degenerateTail(loop.items[0..near_repeat_min_span], 1) orelse return error.TestExpectedLoop;
+    try testing.expectEqual(DegenerateTail{ .tier = .near_repeat, .start = 0 }, first);
+
     try ids.appendSlice(al, honest.items);
     try ids.appendSlice(al, loop.items);
 
