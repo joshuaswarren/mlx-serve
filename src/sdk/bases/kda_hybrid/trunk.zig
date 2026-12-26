@@ -114,6 +114,26 @@ pub const Mla = struct {
     o: Linear,
 };
 
+/// Ling 3.3's absorbed MLA and weighted, rotary CSA indexer.
+pub const Csa = struct {
+    q_a: Linear,
+    q_a_norm: Array,
+    q_b: Linear,
+    kv_a: Linear,
+    kv_a_norm: Array,
+    w_kc: Array,
+    w_vc: Array,
+    idx_wq_b: Linear,
+    idx_wk: Linear,
+    idx_gate: Linear,
+    idx_ape: Array,
+    idx_k_norm_w: Array,
+    idx_k_norm_b: Array,
+    idx_wproj: Linear,
+    g: Linear,
+    o: Linear,
+};
+
 /// A dense SwiGLU layer; gate|up joined rows read at one row.
 pub const Dense = struct { gate: Linear, up: Linear, down: Linear, gu: linear.Joined = .{} };
 
@@ -122,7 +142,7 @@ pub const Layer = struct {
     post_norm: Array,
     attn_hc: ?Mhc = null,
     ffn_hc: ?Mhc = null,
-    mixer: union(enum) { kda: Kda, dsa: Dsa, mla: Mla },
+    mixer: union(enum) { kda: Kda, dsa: Dsa, mla: Mla, csa: Csa },
     mlp: union(enum) { dense: Dense, moe: moe.Moe.Weights },
 };
 
@@ -214,7 +234,7 @@ pub const Model = struct {
     }
 
     pub fn ssmStateDtype(m: *const Model) mlx.mlx_dtype {
-        return if (m.c.isGlm5()) .float32 else .bfloat16;
+        return if (m.c.isGlm5() or m.c.isLing33()) .float32 else .bfloat16;
     }
 
     /// `x @ l^T` at `l`'s own quant geometry; under `serial_rows` in calls of `l`'s row-exact width.
@@ -754,12 +774,12 @@ const Loader = struct {
             .out = undefined,
             .conv_w = try l.keep(joined_conv),
             .A_log = a_log,
-            .dt_bias = try l.keep(dt_bias),
+            .dt_bias = if (c.isLing33()) try l.own(try astypeEval(dt_bias, .float32, l.s)) else try l.keep(dt_bias),
             .norm_w = try l.tensor(try std.fmt.bufPrint(&nb, "{s}.o_norm.weight", .{base})),
         };
-        if (glm) {
+        if (glm or c.isLing33()) {
             w.a_log_h = try l.own(try astypeEval(a_log_raw, .float32, l.s));
-            w.dt_f32 = try l.own(try astypeEval(dt_bias, .float32, l.s));
+            w.dt_f32 = if (c.isLing33()) w.dt_bias else try l.own(try astypeEval(dt_bias, .float32, l.s));
         }
         for ([_]*Triple{ &qkv, &qkv_parts[0], &qkv_parts[1], &qkv_parts[2], &z, &a, &b, &o, &a2, &z2 }) |t| try l.transposed(t);
         // Decode reads q|k|v and the first gate stages as one row-joined matmul; the parts become views of it.
@@ -811,6 +831,40 @@ const Loader = struct {
             w.q_b = try l.proj(try l.layerName(&nb, i, "attention.q_b_proj"), c.mla_q_lora_rank);
         } else w.q = try l.proj(try l.layerName(&nb, i, "attention.q_proj"), c.hidden_size);
         return w;
+    }
+
+    fn csa(l: *Loader, i: u32) !Csa {
+        const c = l.c;
+        var nb: [256]u8 = undefined;
+        const w_kc = try l.tensor(try l.layerName(&nb, i, "attention.w_kc"));
+        const w_vc = try l.tensor(try l.layerName(&nb, i, "attention.w_vc"));
+        const idx_ape = try l.tensor(try l.layerName(&nb, i, "attention.indexer.wk_gate_ape"));
+        const nh: c_int = @intCast(c.num_attention_heads);
+        const rank: c_int = @intCast(c.mla_kv_lora_rank);
+        const nope: c_int = @intCast(c.mla_qk_nope_head_dim);
+        const vd: c_int = @intCast(c.mla_v_head_dim);
+        if (!std.mem.eql(c_int, mlx.getShape(w_kc), &.{ nh, nope, rank }) or
+            !std.mem.eql(c_int, mlx.getShape(w_vc), &.{ nh, rank, vd }) or
+            !std.mem.eql(c_int, mlx.getShape(idx_ape), &.{ @intCast(c.dsa_index_kpool), @intCast(c.dsa_index_head_dim) }))
+            return error.LingCsaWeightShape;
+        return .{
+            .q_a = try l.proj(try l.layerName(&nb, i, "attention.q_a_proj"), c.hidden_size),
+            .q_a_norm = try l.tensor(try l.layerName(&nb, i, "attention.q_a_layernorm.weight")),
+            .q_b = try l.proj(try l.layerName(&nb, i, "attention.q_b_proj"), c.mla_q_lora_rank),
+            .kv_a = try l.proj(try l.layerName(&nb, i, "attention.kv_a_proj_with_mqa"), c.hidden_size),
+            .kv_a_norm = try l.tensor(try l.layerName(&nb, i, "attention.kv_a_layernorm.weight")),
+            .w_kc = w_kc,
+            .w_vc = w_vc,
+            .idx_wq_b = try l.proj(try l.layerName(&nb, i, "attention.indexer.wq_b"), c.mla_q_lora_rank),
+            .idx_wk = try l.proj(try l.layerName(&nb, i, "attention.indexer.wk"), c.hidden_size),
+            .idx_gate = try l.proj(try l.layerName(&nb, i, "attention.indexer.wk_gate"), c.hidden_size),
+            .idx_ape = idx_ape,
+            .idx_k_norm_w = try l.tensor(try l.layerName(&nb, i, "attention.indexer.k_norm.weight")),
+            .idx_k_norm_b = try l.tensor(try l.layerName(&nb, i, "attention.indexer.k_norm.bias")),
+            .idx_wproj = try l.proj(try l.layerName(&nb, i, "attention.indexer.weights_proj"), c.hidden_size),
+            .g = try l.proj(try l.layerName(&nb, i, "attention.g_proj"), c.hidden_size),
+            .o = try l.proj(try l.layerName(&nb, i, "attention.dense"), c.num_attention_heads * c.mla_v_head_dim),
+        };
     }
 
     fn dense(l: *Loader, i: u32) !Dense {
@@ -883,8 +937,8 @@ const Loader = struct {
         const gate_scale = try l.keep(try l.get(try std.fmt.bufPrint(&nb, "{s}.mlp.switch_mlp.gate_proj.expert_scale", .{base})));
         const up_scale = try l.keep(try l.get(try std.fmt.bufPrint(&nb, "{s}.mlp.switch_mlp.up_proj.expert_scale", .{base})));
         try l.transposed(&router);
-        // GLM routes in f32 (`moe_router_dtype`).
-        if (glm and router.s.ctx == null) router.w = try l.f32Table(router.w, false);
+        if ((glm or c.isLing33()) and router.s.ctx == null and router.ext == null)
+            router.w = try l.f32Table(router.w, false);
         var pb: [112]u8 = undefined;
         const mlp_prefix = try std.fmt.bufPrint(&pb, "{s}.mlp", .{base});
         // The head's experts are no routed layer of the stream: they stay resident.
@@ -1005,7 +1059,14 @@ const Loader = struct {
                 L.attn_hc = try l.mhc(base, "attn_hc");
                 L.ffn_hc = try l.mhc(base, "ffn_hc");
             }
-            L.mixer = if (c.isLinearLayer(i)) .{ .kda = try l.kda(i) } else if (c.isGlm5()) .{ .dsa = try l.dsa(base) } else .{ .mla = try l.mla(i) };
+            L.mixer = if (c.isLinearLayer(i))
+                .{ .kda = try l.kda(i) }
+            else if (c.isGlm5())
+                .{ .dsa = try l.dsa(base) }
+            else if (c.isLing33())
+                .{ .csa = try l.csa(i) }
+            else
+                .{ .mla = try l.mla(i) };
             L.mlp = if (c.num_experts > 0 and i >= c.first_k_dense_replace) .{ .moe = try l.routed(base, c.streamed_bank, true) } else .{ .dense = try l.dense(i) };
             if (L.mlp == .moe and i < c.expert_limit_out.len) {
                 // Ling-3.1's clamps after the SiLU: the shared expert's in the block; the routed experts' in the composed
@@ -1073,7 +1134,7 @@ pub fn load(ctx: *const abi.LoadCtx, hooks: Hooks) !*Model {
     // Before the trunk: what is outside the server, for the bank's open (`Fit.load_start`).
     const start = outside_model.readMemory();
     const s: mlx.mlx_stream = if (ctx.stream.ctx) |p| .{ .ctx = p } else mlx.gpuStream();
-    const emb_base: []const u8 = if (std.mem.eql(u8, c.model_type, "bailing_hybrid")) "word_embeddings" else "embed_tokens";
+    const emb_base: []const u8 = if (std.mem.eql(u8, c.model_type, "bailing_hybrid") or c.isLing33()) "word_embeddings" else "embed_tokens";
     var eb: [64]u8 = undefined;
     const prefix = probePrefix(src, c.weight_prefix, try std.fmt.bufPrint(&eb, "{s}.weight", .{emb_base}));
     const m = try gpa.create(Model);
@@ -1086,6 +1147,10 @@ pub fn load(ctx: *const abi.LoadCtx, hooks: Hooks) !*Model {
     if (c.streamed_bank and m.quant.format == null) return error.StreamedBankUnclaimed;
     var l: Loader = .{ .src = src, .c = c, .s = s, .prefix = prefix, .owned = &m.owned, .hooks = hooks, .quant = &m.quant };
     defer l.f16_sources.deinit(gpa);
+    if (c.isLing33()) {
+        const raw_fp8 = try std.fmt.bufPrint(&eb, "{s}.layers.0.attention.q_proj.weight_scale_inv", .{prefix});
+        if (l.has(raw_fp8)) return error.Ling33NeedsConvertedMlxWeights;
+    }
     if (c.num_experts > 0 and !c.streamed_bank) m.experts = try streamed.Streamed.forLoad(gpa, ctx, c.num_experts, s);
     if (m.experts) |*x| l.experts = x;
     var nb: [256]u8 = undefined;

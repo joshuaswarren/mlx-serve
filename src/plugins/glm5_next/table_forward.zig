@@ -165,6 +165,7 @@ fn branch(m: *Model, st: *const Step, normed: Array, lw: *const Layer, attn: boo
         .kda => |*la| try slots_mod.kda(m, st.slots, 0, normed, la, @intCast(li), batch, seq_len, is_prefill, st.capture),
         .dsa => |*d| try dsaAttn(m, st.slots, 0, normed, d, @intCast(li), batch, seq_len),
         .mla => error.GlmLayerIsMla,
+        .csa => error.GlmLayerIsCsa,
     } else switch (lw.mlp) {
         .moe => |*mw| try glm_moe.forward(mw, m.s, normed),
         .dense => |*dw| try m.denseMlp(dw, normed),
@@ -181,6 +182,7 @@ fn branchSlots(m: *Model, sl: Slots, normed: Array, lw: *const Layer, attn: bool
     switch (lw.mixer) {
         .kda => |*la| return kdaSlots(m, sl, normed, la, @intCast(li)),
         .mla => return error.GlmLayerIsMla,
+        .csa => return error.GlmLayerIsCsa,
         .dsa => |*d| {
             var rows: [MOE_DECODE_BATCH_MAX]Array = undefined;
             var built: usize = 0;

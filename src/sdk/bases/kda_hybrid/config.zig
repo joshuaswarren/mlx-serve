@@ -1,4 +1,4 @@
-//! The KDA-hybrid family config GLM-5.3-Flash (`glm5_next`) and Ling 3.0 (`bailing_hybrid`) share: `Config`, the
+//! The KDA-hybrid family config GLM-5.3-Flash (`glm5_next`) and Ling 3.0 and 3.3 (`bailing_hybrid`) share: `Config`, the
 //! readers, `readCommon`, the shared parse (`parseWith`) and the streaming facts. MLX-free (discovery runs it). Fields
 //! are named as the engine's `ModelConfig` names them, with its defaults, so the modules that still read `ModelConfig`
 //! get them one to one. A shape a plugin does not serve exactly as the engine did is refused `unsupported`.
@@ -70,7 +70,8 @@ pub const Config = struct {
     kda_gate_lower_bound: f32 = 0.0,
     kda_sigmoid_out_gate: bool = true,
 
-    // GLM-5.3: DeepSeek sparse attention (absorbed NoPE MLA over a latent, pooled indexer) inside mHC.
+    // GLM-5.3: DeepSeek sparse attention (absorbed NoPE MLA over a latent, pooled indexer) inside mHC; Ling 3.3's
+    // CSA indexer reads the same fields (`index_compress_ratio` is `dsa_index_kpool`).
     dsa_q_lora_rank: u32 = 0,
     dsa_kv_lora_rank: u32 = 0,
     dsa_head_dim: u32 = 0,
@@ -89,6 +90,8 @@ pub const Config = struct {
     mla_qk_rope_head_dim: u32 = 0,
     mla_v_head_dim: u32 = 0,
     mla_head_gate: bool = false,
+    csa_index_eps: f32 = 1e-6,
+    csa_index_rope_interleaved: bool = true,
 
     has_vision: bool = false,
     vision_hidden_size: u32 = 768,
@@ -141,6 +144,10 @@ pub const Config = struct {
 
     pub fn isGlm5(self: *const Config) bool {
         return std.mem.eql(u8, self.model_type, "glm5_next");
+    }
+
+    pub fn isLing33(self: *const Config) bool {
+        return std.mem.eql(u8, self.model_type, "bailing_moe_v3_vl");
     }
 
     pub fn isLinearLayer(self: *const Config, li: u32) bool {
@@ -213,13 +220,15 @@ fn positive(v: ?std.json.Value) ?u32 {
 
 /// Keys the engine's common block reads for other families; a pack carrying one is not modelled here.
 const foreign_keys = [_][]const u8{
-    "top_k_experts",          "use_bidirectional_attention", "pooling_mode",
-    "sliding_window_pattern", "global_head_dim",             "num_global_key_value_heads",  "num_kv_shared_layers",
-    "attention_k_eq_v",       "final_logit_softcapping",     "hidden_size_per_layer_input", "rope_local_base_freq",
-    "audio_config",           "audio_token_id",              "boa_token_id",                "eoa_token_index",
-    "eoa_token_id",           "image_token_index",           "llm_config",                  "thinker_config",
-    "linear_num_key_heads",   "linear_num_value_heads",      "linear_key_head_dim",         "linear_value_head_dim",
-    "linear_conv_kernel_dim", "full_attention_interval",
+    "top_k_experts",               "use_bidirectional_attention", "pooling_mode",
+    "sliding_window_pattern",      "global_head_dim",             "num_global_key_value_heads",
+    "num_kv_shared_layers",        "attention_k_eq_v",            "final_logit_softcapping",
+    "hidden_size_per_layer_input", "rope_local_base_freq",        "audio_config",
+    "audio_token_id",              "boa_token_id",                "eoa_token_index",
+    "eoa_token_id",                "image_token_index",           "llm_config",
+    "thinker_config",              "linear_num_key_heads",        "linear_num_value_heads",
+    "linear_key_head_dim",         "linear_value_head_dim",       "linear_conv_kernel_dim",
+    "full_attention_interval",
 };
 
 pub const Objects = struct {
@@ -338,7 +347,6 @@ pub fn readCommon(c: *Config, o: Objects) ParseError!void {
     try intIf(root, "boi_token_id", &c.boi_token_id);
     try intIf(root, "eoi_token_id", &c.eoi_token_id);
 }
-
 
 /// The processor's image budget (`processor_config.json`, then `preprocessor_config.json`), as the engine reads it.
 pub fn readProcessor(c: *Config, dir: *const abi.PackDir) void {

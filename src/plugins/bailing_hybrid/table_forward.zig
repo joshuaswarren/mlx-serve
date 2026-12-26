@@ -8,6 +8,7 @@ const slots_mod = @import("../../sdk/bases/kda_hybrid/slots.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
 const glm_moe = @import("../../sdk/bases/kda_hybrid/moe.zig");
 const mla = @import("mla.zig");
+const csa = @import("csa.zig");
 
 const Array = mlx.mlx_array;
 
@@ -44,6 +45,7 @@ pub fn hidden(m: *trunk.Model, st: *const Step, token_ids: Array) !Array {
         const attn_out = switch (lw.mixer) {
             .kda => |*la| try slots_mod.kda(m, st.slots, 0, normed, la, li, batch, seq_len, is_prefill, st.capture),
             .mla => |*w| try mla.mlaAttn(m, st.slots, normed, w, li, offset, batch, seq_len, is_prefill),
+            .csa => |*w| try csa.csaAttn(m, st.slots, normed, w, li, offset, batch, seq_len),
             .dsa => return error.LingLayerIsDsa,
         };
         defer _ = mlx.mlx_array_free(attn_out);

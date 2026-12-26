@@ -20,6 +20,7 @@ const Owner = struct {
 /// Attach the launch's adapter for `model_dir` to the loaded trunk `m` (a no-op when the launch names none).
 pub fn attach(m: *trunk.Model, model_dir: []const u8) !void {
     if (!lora.launchFor(model_dir).any()) return;
+    if (m.c.isLing33()) return error.LoraUnsupportedLayout;
     if (m.c.streamed_bank or m.bank != null or m.experts != null) return error.LoraStreamedPack;
     // `Model.embedding` hands the trunk bf16 activations whatever the pack stores.
     var at = (try lora.LaunchAttach.open(model_dir, .bailing_hybrid, .bfloat16, m.s)) orelse return;
@@ -62,7 +63,7 @@ pub fn attach(m: *trunk.Model, model_dir: []const u8) !void {
                 try at.one(o, i, "attention.g_proj", &a.g, 0);
                 try at.one(o, i, "attention.dense", &a.o, 0);
             },
-            .dsa => return error.LoraUnsupportedLayout,
+            .dsa, .csa => return error.LoraUnsupportedLayout,
         }
         switch (L.mlp) {
             .dense => |*d| {

@@ -1,6 +1,4 @@
-//! Ling 3.0's (`bailing_hybrid`, BailingMoeV3) claim and parse onto the KDA-hybrid family config it shares with
-//! GLM-5.3-Flash (`sdk/bases/kda_hybrid/config.zig`). MLX-free. Three KDA layers per Multi-head Latent Attention
-//! layer, grouped sigmoid routing with an expert bias, one ungated shared expert.
+//! Ling KDA hybrids: BailingMoeV3 with dense MLA, and the Ling-3.3-flash text decoder with weighted CSA.
 
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
@@ -22,19 +20,19 @@ pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .gate_models = &.{"rapid-mlx/Ling-3.0-tiny-MLX-4bit"},
 };
 
-pub const model_types = [_][]const u8{"bailing_hybrid"};
+pub const model_types = [_][]const u8{ "bailing_hybrid", "bailing_moe_v3_vl" };
 
 pub const claims = sdk.claimsByType(&model_types);
 
 /// The family arm of the engine's parse for `bailing_hybrid`.
 fn readLing(c: *Config, o: Objects) ParseError!void {
     const cfg = o.cfg;
-    c.model_type = "bailing_hybrid";
+    c.model_type = if (std.mem.eql(u8, o.root.get("model_type").?.string, "bailing_moe_v3_vl")) "bailing_moe_v3_vl" else "bailing_hybrid";
     c.weight_prefix = "model";
     c.has_sliding_window = false;
     c.rope_scaling_factor = 1.0;
     c.rope_local_base_freq = c.rope_theta;
-    try intIf(cfg, "layer_group_size", &c.full_attention_interval);
+    if (!c.isLing33()) try intIf(cfg, "layer_group_size", &c.full_attention_interval);
 
     c.linear_num_key_heads = c.num_attention_heads;
     c.linear_num_value_heads = c.num_attention_heads;
@@ -104,6 +102,55 @@ fn readLing(c: *Config, o: Objects) ParseError!void {
         if (m == .string and std.mem.eql(u8, m.string, "exl3")) {
             c.streamed_bank = true;
         };
+    if (c.isLing33()) try readCsa(c, o);
+}
+
+fn readCsa(c: *Config, o: Objects) ParseError!void {
+    const cfg = o.cfg;
+    const archs = field(o.root, "architectures") orelse return error.Unsupported;
+    if (archs != .array) return error.InvalidConfigField;
+    for (archs.array.items) |arch| {
+        if (arch == .string and std.mem.eql(u8, arch.string, "BailingMoeV3VLForConditionalGeneration")) break;
+    } else return error.Unsupported;
+
+    const schedule = field(cfg, "layer_group_size") orelse return error.Unsupported;
+    if (schedule != .array) return error.InvalidConfigField;
+    if (c.num_hidden_layers != 72 or schedule.array.items.len != c.num_hidden_layers) return error.Unsupported;
+    for (schedule.array.items, 1..) |selector, i| {
+        if (try u32v(selector) != @intFromBool(i % 8 != 0)) return error.Unsupported;
+    }
+    c.full_attention_interval = 8;
+
+    try intIf(cfg, "index_n_heads", &c.dsa_index_heads);
+    try intIf(cfg, "index_head_dim", &c.dsa_index_head_dim);
+    try intIf(cfg, "index_topk", &c.dsa_index_topk);
+    try intIf(cfg, "index_compress_ratio", &c.dsa_index_kpool);
+    if (c.dsa_index_heads != 32 or c.dsa_index_head_dim != 128 or c.dsa_index_topk != 2048 or c.dsa_index_kpool != 4 or
+        c.num_attention_heads != 64 or c.head_dim != 128 or c.linear_conv_kernel_dim != 4 or
+        c.mla_q_lora_rank != 1536 or c.mla_kv_lora_rank != 512 or c.mla_qk_nope_head_dim != 128 or
+        c.mla_qk_rope_head_dim != 64 or c.mla_v_head_dim != 128 or !c.mla_head_gate or
+        c.kda_gate_lower_bound != -5.0 or c.nextn_layers != 0 or c.streamed_bank)
+        return error.Unsupported;
+
+    inline for (.{ "kda_safe_gate", "index_weighted_pooling" }) |key| {
+        const value = field(cfg, key) orelse return error.Unsupported;
+        if (value != .bool or !value.bool) return error.Unsupported;
+    }
+    const norm = field(cfg, "index_k_norm_type") orelse return error.Unsupported;
+    if (norm != .string or !std.mem.eql(u8, norm.string, "LayerNorm")) return error.Unsupported;
+    if (field(cfg, "index_k_norm_eps")) |v| c.csa_index_eps = try f32v(v);
+    if (!std.math.isFinite(c.csa_index_eps) or c.csa_index_eps <= 0.0) return error.InvalidConfigField;
+    if (field(cfg, "indexer_rope_interleave")) |v| {
+        if (v != .bool) return error.InvalidConfigField;
+        c.csa_index_rope_interleaved = v.bool;
+    }
+    inline for (.{ "use_attention_residual", "use_latent_moe", "use_power_adaptive_activation", "use_qkv_bias" }) |key| {
+        if (field(cfg, key)) |v| {
+            if (v != .bool) return error.InvalidConfigField;
+            if (v.bool) return error.Unsupported;
+        }
+    }
+    if (field(cfg, "rope_scaling") != null) return error.Unsupported;
 }
 
 /// A per-layer SwiGLU limit list (`key`) into `out`: whole numbers 0 to 255, at most `out.len` layers.
@@ -131,7 +178,13 @@ fn lingFacts(c: *const Config, p: *abi.Parsed) void {
     // A NextN layer drafts one token a round over the trunk's final-normed hidden (`head.zig`), on any pack that
     // declares it. One that ships no `eh_proj` still loads: the head's `MissingMtpWeight` reads as a headless pack.
     if (c.nextn_layers > 0) p.spec = .{ .mtp_default_depth = 1, .mtp_layout = .in_checkpoint, .head_reads_final_norm = true };
-    p.cache.ssm_state = .{ .entries = c.num_hidden_layers, .dtype = .bf16 };
+    p.cache.ssm_state = .{ .entries = c.num_hidden_layers, .dtype = if (c.isLing33()) .f32 else .bf16 };
+    if (c.isLing33()) {
+        p.caps.images = false;
+        p.caps.lora = false;
+        p.caps.dflash_capture = false;
+        p.cache.layout_namespace = abi.Str.of("ling33-csa");
+    }
     p.weights.prefix = abi.Str.of(c.weight_prefix);
 }
 
@@ -151,6 +204,41 @@ fn parseJson(json: []const u8, out: *abi.Parsed) abi.Verdict {
     const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
     const dir = mem.packDir();
     return parse(&dir, abi.Str.of(json), .{}, null, true, out);
+}
+
+const ling33_config = @embedFile("../../fixtures/model-configs/bailing_moe_v3_vl-ling-3.3-flash.json");
+
+test "bailing_hybrid config: Ling 3.3 retains the release's text geometry" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(ling33_config, &p).isOk());
+    defer freeParsed(&p);
+    const c = of(&p);
+    try testing.expect(c.isLing33());
+    try testing.expectEqual(@as(u32, 72), c.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 9), c.attnLayerCount());
+    try testing.expectEqual(@as(u32, 4), c.dsa_index_kpool);
+    try testing.expectEqual(@as(u32, 2048), c.dsa_index_topk);
+    try testing.expectEqual(@as(f32, -5), c.kda_gate_lower_bound);
+    try testing.expectEqual(@as(u8, 0), c.expert_limit_out[63]);
+    try testing.expectEqual(@as(u8, 10), c.expert_limit_out[64]);
+    try testing.expectEqual(@as(u8, 10), c.shared_limit_out[71]);
+    try testing.expectEqual(abi.DType.f32, p.cache.ssm_state.dtype);
+    try testing.expect(!p.caps.images and !p.caps.batches_decode);
+}
+
+test "bailing_hybrid config: Ling 3.3 refuses a shifted layer schedule or unsafe KDA gate" {
+    const replacements = .{
+        .{ "\"layer_group_size\": [\n      1,", "\"layer_group_size\": [\n      0," },
+        .{ "\"kda_safe_gate\": true", "\"kda_safe_gate\": false" },
+    };
+    inline for (replacements) |r| {
+        try testing.expect(std.mem.indexOf(u8, ling33_config, r[0]) != null);
+        const changed = try std.mem.replaceOwned(u8, testing.allocator, ling33_config, r[0], r[1]);
+        defer testing.allocator.free(changed);
+        var p: abi.Parsed = .{};
+        try testing.expectEqual(abi.Verdict.Code.unsupported, parseJson(changed, &p).code);
+        try testing.expect(p.private == null);
+    }
 }
 
 test "bailing_hybrid config: Ling 3.0 tiny parses into the shell and the family config" {

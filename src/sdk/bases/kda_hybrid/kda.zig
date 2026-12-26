@@ -59,9 +59,9 @@ fn scalarOf(v: f32, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !Array {
     return out;
 }
 
-/// The q/k RMS norm's epsilon: GLM's reference normalizes with fla's l2norm (1e-6 on the SUM of squares).
+/// FLA's l2norm places epsilon on the sum rather than the mean of squares.
 fn qkNormEps(m: *const Model) f32 {
-    return if (m.c.isGlm5()) 1e-6 / @as(f32, @floatFromInt(m.c.linear_key_head_dim)) else 1e-6;
+    return if (m.c.isGlm5() or m.c.isLing33()) 1e-6 / @as(f32, @floatFromInt(m.c.linear_key_head_dim)) else 1e-6;
 }
 
 /// `exp(-exp(A_log) * softplus(a + dt_bias))`, compiled where the load compiled it.

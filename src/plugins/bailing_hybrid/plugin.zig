@@ -36,13 +36,16 @@ pub const table = abi.ModelTable{
     .meters = &host.meters,
 };
 
-/// KDA layers keep a recurrent state; an MLA layer caches every head's expanded key (nope | rope) and value.
+/// KDA layers keep recurrence and convolution state. Ling 3.0 caches expanded MLA; Ling 3.3 keeps one latent and
+/// rotary key plus the index features in the same prefix-cache entry.
 pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
     const c = config.of(p);
     const first: u32 = if (span) |s| s.first else 0;
     const n = @min(if (span) |s| s.count else c.num_hidden_layers, cap);
     for (out[0..n], first..) |*l, li| l.* = if (c.isLinearLayer(@intCast(li)))
         .{ .kind = .linear }
+    else if (c.isLing33())
+        .{ .kind = .full, .kv_heads = 1, .k_dim = c.mla_kv_lora_rank + c.mla_qk_rope_head_dim, .v_dim = 2 * c.dsa_index_head_dim }
     else
         .{ .kind = .full, .kv_heads = c.num_attention_heads, .k_dim = c.mla_qk_nope_head_dim + c.mla_qk_rope_head_dim, .v_dim = c.mla_v_head_dim };
     return n;
@@ -54,10 +57,14 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
 fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     const c = config.of(p);
     const qk: u32 = c.mla_qk_nope_head_dim + c.mla_qk_rope_head_dim;
+    const cache_width: u64 = if (c.isLing33())
+        @as(u64, c.mla_kv_lora_rank) + c.mla_qk_rope_head_dim + 2 * c.dsa_index_head_dim
+    else
+        @as(u64, c.num_attention_heads) * (qk + c.mla_v_head_dim);
     out.* = .{
-        .kv_per_token = @as(u64, c.attnLayerCount()) * c.num_attention_heads * (qk + c.mla_v_head_dim) * 2,
-        .ssm_checkpoint = c.ssmCheckpointBytes(2),
-        .prefill_score_width = qk,
+        .kv_per_token = @as(u64, c.attnLayerCount()) * cache_width * 2,
+        .ssm_checkpoint = c.ssmCheckpointBytes(if (c.isLing33()) 4 else 2),
+        .prefill_score_width = if (c.isLing33()) c.mla_kv_lora_rank + c.mla_qk_rope_head_dim else qk,
         .prefill_bytes = if (c.streamed_bank) &prefillBytes else null,
         .flags = .{ .decode_room = if (c.streamed_bank) .billed else .by_name, .reserves_request = c.streamed_bank },
     };
@@ -143,6 +150,43 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 test {
     _ = config;
     _ = ling_lora;
+    _ = @import("csa_test.zig");
+}
+
+test "Ling 3.3 cache and bill use nine latent layers and 63 f32 KDA checkpoints" {
+    var c: Family = .{
+        .model_type = "bailing_moe_v3_vl",
+        .num_hidden_layers = 72,
+        .num_attention_heads = 64,
+        .full_attention_interval = 8,
+        .linear_num_key_heads = 64,
+        .linear_num_value_heads = 64,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .mla_kv_lora_rank = 512,
+        .mla_qk_nope_head_dim = 128,
+        .mla_qk_rope_head_dim = 64,
+        .mla_v_head_dim = 128,
+        .dsa_index_head_dim = 128,
+    };
+    const parsed: abi.Parsed = .{ .private = &c };
+    var layers: [72]abi.LayerCache = undefined;
+    try std.testing.expectEqual(@as(u32, 72), layout(&parsed, null, &layers, layers.len));
+    for (layers, 1..) |layer, n| {
+        if (n % 8 != 0) {
+            try std.testing.expectEqual(abi.LayerKind.linear, layer.kind);
+        } else {
+            try std.testing.expectEqual(abi.LayerKind.full, layer.kind);
+            try std.testing.expectEqual(@as(u32, 1), layer.kv_heads);
+            try std.testing.expectEqual(@as(u32, 576), layer.k_dim);
+            try std.testing.expectEqual(@as(u32, 256), layer.v_dim);
+        }
+    }
+    var charged: abi.Bill = .{};
+    bill(&parsed, &.{}, &charged);
+    try std.testing.expectEqual(@as(u64, 14_976), charged.kv_per_token);
+    try std.testing.expectEqual(@as(u64, 273_530_880), charged.ssm_checkpoint);
 }
 
 test "bailing_hybrid serial verify: a streaming pack's verify of up to 16 rows; never a prompt, a decode or an MLX pack" {
