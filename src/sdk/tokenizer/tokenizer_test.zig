@@ -489,17 +489,14 @@ test "WordPiece encode lowercases input" {
 }
 
 // Helper for pre-tokenizer tests: run gpt2PreTokenize and compare the
-// emitted word strings to an expected slice. Owns the dupe'd word memory.
+// emitted word strings to an expected slice. Words borrow the input.
 fn expectPreTokens(allocator: std.mem.Allocator, input: []const u8, expected: []const []const u8) !void {
     return expectPreTokensG(allocator, input, 1, expected);
 }
 
 fn expectPreTokensL3(allocator: std.mem.Allocator, input: []const u8, expected: []const []const u8) !void {
     var words: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (words.items) |w| allocator.free(w);
-        words.deinit(allocator);
-    }
+    defer words.deinit(allocator);
     try llama3PreTokenize(allocator, input, false, &words);
     if (words.items.len != expected.len) {
         std.debug.print("\n  llama3 pre-tokenize on {s}: got {d} words, expected {d}\n", .{
@@ -518,10 +515,7 @@ fn expectPreTokensL3(allocator: std.mem.Allocator, input: []const u8, expected: 
 
 fn expectPreTokensG(allocator: std.mem.Allocator, input: []const u8, digit_group: u8, expected: []const []const u8) !void {
     var words: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (words.items) |w| allocator.free(w);
-        words.deinit(allocator);
-    }
+    defer words.deinit(allocator);
     try gpt2PreTokenize(allocator, input, digit_group, &words);
     if (words.items.len != expected.len) {
         std.debug.print("\n  pre-tokenize on {s}: got {d} words, expected {d}\n", .{
@@ -609,17 +603,13 @@ test "Flint's pre-tokenizer: the cased grammar over isolated digit and CJK runs,
     try testing.expectEqual(PretokStyle.cased, style);
     try testing.expect(runs.digits and runs.cjk);
     var words: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (words.items) |w| testing.allocator.free(w);
-        words.deinit(testing.allocator);
-    }
+    defer words.deinit(testing.allocator);
     try isolatedRunsPreTokenize(testing.allocator, "Python's server can't 12345 你好世界 x.indexOf(UserDefaults)\n//! DON'T", style, digitGroupFromPreTokenizer(parsed.value), runs, &words);
     const want = [_][]const u8{ "Python's", " server", " can't", " ", "123", "45", " ", "你好世界", " x", ".index", "Of", "(User", "Defaults", ")\n", "//!", " DON'T" };
     try testing.expectEqual(want.len, words.items.len);
     for (want, words.items) |w, got| try testing.expectEqualStrings(w, got);
     // A format character (U+200B) is neither punctuation nor symbol: no branch takes it, and HF
     // keeps the unmatched character whole as its own piece (fixture fuzz_049).
-    for (words.items) |w| testing.allocator.free(w);
     words.clearRetainingCapacity();
     try isolatedRunsPreTokenize(testing.allocator, "  \u{2028}\u{2003}\u{200b}(don't:}?]Z\u{2028}\u{1680}:\u{2003}", style, 3, runs, &words);
     const fuzz = [_][]const u8{ "  \u{2028}", "\u{2003}", "\u{200b}", "(don't", ":}?]", "Z", "\u{2028}", "\u{1680}", ":", "\u{2003}" };
@@ -633,7 +623,6 @@ test "Flint's pre-tokenizer: the cased grammar over isolated digit and CJK runs,
         .{ .in = "a\u{200b}\u{200b}", .want = &.{ "a", "\u{200b}\u{200b}" } },
     };
     for (gaps) |g| {
-        for (words.items) |w| testing.allocator.free(w);
         words.clearRetainingCapacity();
         try isolatedRunsPreTokenize(testing.allocator, g.in, style, 3, runs, &words);
         try testing.expectEqual(g.want.len, words.items.len);
@@ -802,10 +791,7 @@ test "pre-tokenize: DeepSeek's digit and CJK Splits run first, so a whitespace r
     };
     for (cases) |c| {
         var words: std.ArrayList([]const u8) = .empty;
-        defer {
-            for (words.items) |w| a.free(w);
-            words.deinit(a);
-        }
+        defer words.deinit(a);
         try isolatedRunsPreTokenize(a, c[0], .gpt2, 3, runs, &words);
         try testing.expectEqual(c[1].len, words.items.len);
         for (c[1], words.items) |want, got| try testing.expectEqualStrings(want, got);
@@ -1769,4 +1755,62 @@ test "encode loops do bounded allocator work per piece and per candidate" {
     const wp_ids = try wp_tok.encode(allocator, "aaaaaaaabbbbbbbb aabbaa aabbaabbaabb");
     defer allocator.free(wp_ids);
     try testing.expect(counter.allocations <= 16);
+
+    // ByteLevel: ~400 pre-tokens but no per-word dupe — the words borrow `text`.
+    var bl_tok = Tokenizer.initEmptyForTests(testing.allocator, .byte_level_bpe);
+    defer bl_tok.vocab.deinit();
+    defer bl_tok.id_to_token.deinit();
+    defer bl_tok.merge_ranks.deinit();
+    defer bl_tok.special_tokens.deinit();
+    defer bl_tok.unicode_to_byte.deinit();
+    for ([_][]const u8{ "a", "b", "c", "\u{c4}\u{a0}", "ab", "bc" }, 0..) |t, id|
+        try bl_tok.vocab.put(t, @intCast(id + 1));
+
+    var bl_text = std.ArrayList(u8).empty;
+    defer bl_text.deinit(testing.allocator);
+    for (0..200) |_| try bl_text.appendSlice(testing.allocator, "ab c");
+
+    counter.allocations = 0;
+    const bl_ids = try bl_tok.encode(allocator, bl_text.items);
+    defer allocator.free(bl_ids);
+    try testing.expect(counter.allocations <= 64);
+    try testing.expect(bl_ids.len > 0);
+}
+
+test "preTokenize bench: ns per word over a 48KB mixed corpus (-Dslow-tests)" {
+    if (!@import("build_options").slow_tests) return error.SkipZigTest;
+    const a = testing.allocator;
+    var corpus = std.ArrayList(u8).empty;
+    defer corpus.deinit(a);
+    var seed: u64 = 0x9e3779b97f4a7c15;
+    while (corpus.items.len < 48 * 1024) {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        const pick = (seed >> 33) % 7;
+        try corpus.appendSlice(a, switch (pick) {
+            0 => "the quick brown fox jumps over 13 lazy dogs",
+            1 => " don't stop believing 123456 numbers",
+            2 => "x.indexOf(UserDefaults) != nil && ok()",
+            3 => "   padded   whitespace   runs",
+            4 => "你好世界 mixed cjk text ",
+            5 => "punct!?# symbols run\n",
+            else => "e\u{0301} combining marks \u{2028} separators ",
+        });
+    }
+    var words: std.ArrayList([]const u8) = .empty;
+    defer words.deinit(a);
+    var timer = try std.time.Timer.start();
+    const iters = 200;
+    for ([_]PretokStyle{ .gpt2, .llama3, .cased, .tekken }) |style| {
+        var n_words: usize = 0;
+        timer.reset();
+        for (0..iters) |_| {
+            words.clearRetainingCapacity();
+            try isolatedRunsPreTokenize(a, corpus.items, style, 3, .{}, &words);
+            n_words = words.items.len;
+        }
+        const ns = timer.read() / iters;
+        std.debug.print("pretok {s}: {d} ns/call over {d} words ({d:.1} ns/word)\n", .{
+            @tagName(style), ns, n_words, @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(n_words)),
+        });
+    }
 }
