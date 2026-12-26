@@ -1000,6 +1000,24 @@ test "bpeMerge: merges keyed on ids equal merges keyed on strings, and a merge w
     try testing.expect(tok.id_merges == null);
 }
 
+test "bpeMerge: ASCII seed ids preserve zero, misses, and adjacent UTF-8 symbols" {
+    const a = testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+    defer tok.deinit();
+    for ([_][]const u8{ "a", "z", "é", "aé", "aéz" }, 0..) |sym, id| {
+        const owned = try a.dupe(u8, sym);
+        try tok.id_to_token.put(@intCast(id), owned);
+        try tok.vocab.put(owned, @intCast(id));
+    }
+    try tok.merge_ranks.put(.{ .left = try a.dupe(u8, "a"), .right = try a.dupe(u8, "é") }, 0);
+    try tok.merge_ranks.put(.{ .left = try a.dupe(u8, "aé"), .right = try a.dupe(u8, "z") }, 1);
+    try tok.buildIdMerges();
+    try testing.expect(tok.id_merges != null);
+    const ids = try tok.bpeMerge(a, "aéz?azé");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 4, 0, 1, 2 }, ids);
+}
+
 test "bpeMerge: leftmost pair wins rank ties" {
     const allocator = testing.allocator;
     var vocab = std.StringHashMap(u32).init(allocator);

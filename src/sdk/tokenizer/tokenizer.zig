@@ -137,6 +137,8 @@ pub const Tokenizer = struct {
     merge_ranks: std.HashMap(MergePair, u32, MergePairContext, std.hash_map.default_max_load_percentage),
     /// `merge_ranks` keyed on the halves' ids, with the merged token's id (`buildIdMerges`); null: merges run on strings.
     id_merges: ?std.HashMapUnmanaged(u64, IdMerge, IdPairContext, std.hash_map.default_max_load_percentage) = null,
+    /// Initial ASCII-symbol ids for the id-keyed merge path. Filled with `id_merges`.
+    ascii_symbol_ids: [128]u32 = @splat(no_id),
     allocator: std.mem.Allocator,
     /// Special tokens (string -> id)
     special_tokens: std.StringHashMap(u32),
@@ -342,6 +344,9 @@ pub const Tokenizer = struct {
             const got = m.getOrPutAssumeCapacity(@as(u64, l.?) << 32 | r.?);
             if (got.found_existing) return m.deinit(self.allocator);
             got.value_ptr.* = .{ .rank = e.value_ptr.*, .id = id };
+        }
+        for (&self.ascii_symbol_ids, 0..) |*id, byte| {
+            id.* = self.vocab.get(&.{@as(u8, @intCast(byte))}) orelse no_id;
         }
         self.id_merges = m;
     }
@@ -1144,8 +1149,13 @@ pub const Tokenizer = struct {
         const by_id = self.id_merges != null;
         var idx: usize = 0;
         while (idx < input.len) {
-            const char_len = std.unicode.utf8ByteSequenceLength(input[idx]) catch 1;
-            const end = @min(idx + char_len, input.len);
+            const byte = input[idx];
+            const ascii = byte < 0x80;
+            const end = if (ascii) idx + 1 else @min(idx + (std.unicode.utf8ByteSequenceLength(byte) catch 1), input.len);
+            const id = if (!by_id) no_id else if (ascii)
+                self.ascii_symbol_ids[byte]
+            else
+                self.vocab.get(input[idx..end]) orelse no_id;
             const i: i32 = @intCast(nodes.items.len);
             try nodes.append(allocator, .{
                 .start = @intCast(idx),
@@ -1153,7 +1163,7 @@ pub const Tokenizer = struct {
                 .prev = i - 1,
                 .next = if (end < input.len) i + 1 else -1,
                 .ver = 0,
-                .id = if (by_id) self.vocab.get(input[idx..end]) orelse no_id else no_id,
+                .id = id,
             });
             idx = end;
         }
