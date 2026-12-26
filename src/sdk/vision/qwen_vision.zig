@@ -488,7 +488,7 @@ pub fn imageTokenCount(resized: Resized, patch: u32, merge: u32) u32 {
 /// layout [C, tps, py, px] — the exact ordering of mlx-vlm's `_process_one`
 /// transpose. Each `frames[tt]` is `[C, rh, rw]`, already rescaled+normalized
 /// and resized to the SAME (rh, rw) as every other frame in the group (a
-/// video's whole frame set shares one patch grid). Caller owns `out`.
+/// video's whole frame set shares one patch grid). `out` must not overlap the frames.
 pub fn buildPixelValuesVideo(
     out: []f32,
     frames: []const []const f32,
@@ -525,15 +525,11 @@ pub fn buildPixelValuesVideo(
                         var tt: u32 = 0;
                         while (tt < tps) : (tt += 1) {
                             const frame = frames[tt];
-                            var py: u32 = 0;
-                            while (py < patch) : (py += 1) {
-                                const y = row * patch + py;
-                                var px: u32 = 0;
-                                while (px < patch) : (px += 1) {
-                                    const x = col * patch + px;
-                                    out[base + f] = frame[@as(usize, c) * plane + @as(usize, y) * rw + x];
-                                    f += 1;
-                                }
+                            var src = @as(usize, c) * plane + @as(usize, row) * patch * rw + col * patch;
+                            for (0..patch) |_| {
+                                @memcpy(out[base + f ..][0..patch], frame[src..][0..patch]);
+                                f += patch;
+                                src += rw;
                             }
                         }
                     }
@@ -1646,6 +1642,45 @@ test "qwen buildPixelValuesVideo reads REAL per-frame data, not one frame duplic
         11,   1011, // token3 row1col1
     };
     try std.testing.expectEqualSlices(f32, &expect, pv);
+}
+
+test "qwen buildPixelValuesVideo preserves whole patch rows across merge blocks" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 2, 14, 16 }) |patch| {
+        const merge = 2;
+        const gh = 2 * merge;
+        const gw = 3 * merge;
+        const rh = gh * patch;
+        const rw = gw * patch;
+        const channels = 3;
+        const plane = @as(usize, rh) * rw;
+        const first = try a.alloc(f32, channels * plane);
+        defer a.free(first);
+        const second = try a.alloc(f32, channels * plane);
+        defer a.free(second);
+        for (first, second, 0..) |*p, *q, i| {
+            p.* = @floatFromInt(i);
+            q.* = -@as(f32, @floatFromInt(i));
+        }
+        first[1] = @bitCast(@as(u32, 0x7fc01234));
+        const frames = [_][]const f32{ first, second };
+        const out = try a.alloc(f32, first.len * frames.len);
+        defer a.free(out);
+
+        buildPixelValuesVideo(out, &frames, channels, rh, rw, patch, merge);
+        const area = @as(usize, patch) * patch;
+        const features = channels * frames.len * area;
+        for (out, 0..) |pixel, i| {
+            const token = i / features;
+            const block = token / (merge * merge);
+            const row = (block / (gw / merge) * merge + token / merge % merge) * patch;
+            const col = (block % (gw / merge) * merge + token % merge) * patch;
+            const channel = i / (frames.len * area) % channels;
+            const frame = frames[i / area % frames.len];
+            const want = frame[channel * plane + (row + i / patch % patch) * rw + col + i % patch];
+            try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(pixel)));
+        }
+    }
 }
 
 test "fillVisionRope: merge-block token order, [h | w | h | w] angles per row" {
