@@ -80,7 +80,10 @@ pub const Utf8Carry = struct {
         const raw_start = out.items.len;
         try decodeTokenAppend(allocator, lm, tok, token_id, out);
         const raw_len = out.items.len - raw_start;
-        const tail = utf8TrailingIncomplete(out.items);
+        const tail = if (out.items.len != 0 and out.items[out.items.len - 1] >= 0x80)
+            utf8TrailingIncomplete(out.items)
+        else
+            0;
         if (tail > 0) {
             @memcpy(self.buf[0..tail], out.items[out.items.len - tail ..]);
             self.len = @intCast(tail);
@@ -308,4 +311,35 @@ test "Utf8Carry ships the SentencePiece lead space like the buffered decode" {
     _ = try keep.decodeAppend(a, &lm, &tok, 1, false, &buf);
     const second = try keep.decodeAppend(a, &lm, &tok, 2, false, &buf);
     try testing.expectEqualStrings(" world", second.text);
+}
+
+test "Utf8Carry preserves split UTF-8 across silent tokens and ASCII tails" {
+    const a = testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+    defer tok.deinit();
+    try tok.id_to_token.put(1, "hello\xF0\x9F");
+    try tok.id_to_token.put(2, "\x8E\x89!");
+    try tok.id_to_token.put(3, "\xE2");
+    try tok.id_to_token.put(4, "bye");
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+    var carry: Utf8Carry = .{};
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+
+    const prefix = try carry.decodeAppend(a, &lm, &tok, 1, false, &buf);
+    try testing.expectEqualStrings("hello", prefix.text);
+    try testing.expectEqual(@as(usize, 7), prefix.raw_token_len);
+    const silent = try carry.decodeAppend(a, &lm, &tok, 999, false, &buf);
+    try testing.expectEqualStrings("", silent.text);
+    try testing.expectEqual(@as(usize, 0), silent.raw_token_len);
+    const complete = try carry.decodeAppend(a, &lm, &tok, 2, false, &buf);
+    try testing.expectEqualStrings("🎉!", complete.text);
+    try testing.expectEqual(@as(usize, 3), complete.raw_token_len);
+
+    const partial = try carry.decodeAppend(a, &lm, &tok, 3, false, &buf);
+    try testing.expectEqualStrings("", partial.text);
+    const ascii = try carry.decodeAppend(a, &lm, &tok, 4, true, &buf);
+    try testing.expectEqualStrings("bye", ascii.text);
+    try testing.expectEqual(@as(usize, 1), ascii.dropped_carry);
 }
