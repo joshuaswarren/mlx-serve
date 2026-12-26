@@ -687,6 +687,56 @@ test "KVCache snapshot then more updates does not corrupt the snapshot" {
     try testing.expectEqual(@as(usize, 2), cache.step);
 }
 
+test "KVCache: dense restore regrowth keeps only the matched prefix and appends its suffix" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const kept = 1024;
+    var donor = try KVCache.init(testing.allocator, 1);
+    defer donor.deinit();
+    try kvAppendPrefill(&donor, 4096, 93, s);
+    var snapshot = try donor.snapshot();
+    defer snapshot.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try cache.restore(&snapshot);
+    try cache.truncate(kept, s);
+
+    const k = try kvAppendPacked(1, 7, 11, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try kvAppendPacked(1, 7, 17, s);
+    defer _ = mlx.mlx_array_free(v);
+    var view = try cache.update(0, k, v, s, 0);
+    defer view.deinit();
+
+    var original = try donor.denseView(0, s);
+    defer original.deinit();
+    for ([_][3]mlx.mlx_array{ .{ original.k, k, view.k }, .{ original.v, v, view.v } }) |pair| {
+        var prefix = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(prefix);
+        try mlx.check(mlx.mlx_slice(&prefix, pair[0], &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_append_kv_h, kept, kv_append_hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        const parts = [_]mlx.mlx_array{ prefix, pair[1] };
+        const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var expected = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(expected);
+        try mlx.check(mlx.mlx_concatenate_axis(&expected, vec, 2, s));
+        var contiguous = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(contiguous);
+        try mlx.check(mlx.mlx_contiguous(&contiguous, pair[2], false, s));
+        try mlx.check(mlx.mlx_array_eval(expected));
+        try mlx.check(mlx.mlx_array_eval(contiguous));
+        const n = mlx.mlx_array_size(expected);
+        try testing.expectEqual(n, mlx.mlx_array_size(contiguous));
+        const want = mlx.mlx_array_data_bfloat16(expected) orelse return error.InvalidDtype;
+        const got = mlx.mlx_array_data_bfloat16(contiguous) orelse return error.InvalidDtype;
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want[0..n]), std.mem.sliceAsBytes(got[0..n]));
+    }
+    try testing.expectEqual(@as(usize, kept + 7), cache.seqLen(0));
+    try testing.expectEqual(@as(usize, 4096), donor.seqLen(0));
+    try testing.expect(view.kv_cap < 4096);
+}
+
 test "split prefix: a short share of a longer donor never freezes the donor's buffer (#1865)" {
     // A 131072-token donor entry; the request keeps only its first 16384 tokens.
     // Splitting would pin (and bill) the donor's whole buffer as the read-only

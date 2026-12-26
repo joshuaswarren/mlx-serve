@@ -1198,6 +1198,7 @@ pub const KVCache = struct {
         }
 
         const grow = self.planGrow(entry, new_len);
+        const append_on_grow = entry.shared_view and entry.keep == 0 and (if (grow) |g| g.kept > 0 else false);
         if (entry.shared_view) {
             if (entry.initialized and grow == null) {
                 const k_owned = try materializedOwnedCopy(s, entry.keys);
@@ -1214,15 +1215,22 @@ pub const KVCache = struct {
         if (grow) |g| {
             const dtype = mlx.mlx_array_dtype(new_k);
             kv_cap_buf_grows += 1;
-            try growQuantBuf(s, &entry.keys, g, new_shape[0], new_shape[1], new_shape[3], dtype);
-            try growQuantBuf(s, &entry.values, g, new_shape[0], new_shape[1], v_head_dim, dtype);
+            if (append_on_grow) {
+                try growRestoredDense(s, &entry.keys, g, new_k, dtype);
+                try growRestoredDense(s, &entry.values, g, new_v, dtype);
+            } else {
+                try growQuantBuf(s, &entry.keys, g, new_shape[0], new_shape[1], new_shape[3], dtype);
+                try growQuantBuf(s, &entry.values, g, new_shape[0], new_shape[1], v_head_dim, dtype);
+            }
             entry.base += g.drop;
             entry.initialized = true;
         }
 
         // 4. slice_update — write new_k/new_v into buffer at offset
-        try writeAtOffset(s, &entry.keys, entry.offset - entry.base, new_k);
-        try writeAtOffset(s, &entry.values, entry.offset - entry.base, new_v);
+        if (!append_on_grow) {
+            try writeAtOffset(s, &entry.keys, entry.offset - entry.base, new_k);
+            try writeAtOffset(s, &entry.values, entry.offset - entry.base, new_v);
+        }
 
         // 5. Update offset and absolute step
         entry.offset += new_len;
@@ -1461,6 +1469,28 @@ pub const KVCache = struct {
             buf.* = new_buf;
             new_buf = .{ .ctx = null };
         }
+    }
+
+    /// Build the private buffer with the append already in place, so a restored prefix regrows
+    /// by copying `[kept prefix, new KV, spare rows]` once and never writes into its donor.
+    fn growRestoredDense(s: mlx.mlx_stream, buf: *mlx.mlx_array, g: Grow, chunk: mlx.mlx_array, dtype: mlx.mlx_dtype) !void {
+        const shape = mlx.getShape(chunk);
+        const kept: c_int = @intCast(g.kept);
+        const spare = g.cap - kept - shape[2];
+        var prefix = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(prefix);
+        try mlx.check(mlx.mlx_slice(&prefix, buf.*, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ shape[0], shape[1], kept, shape[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        var zero_rows = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(zero_rows);
+        if (spare > 0) try mlx.check(mlx.mlx_zeros(&zero_rows, &[_]c_int{ shape[0], shape[1], spare, shape[3] }, 4, dtype, s));
+        const parts = [_]mlx.mlx_array{ prefix, chunk, zero_rows };
+        const vec = mlx.mlx_vector_array_new_data(&parts, if (spare > 0) 3 else 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var updated = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(updated);
+        try mlx.check(mlx.mlx_concatenate_axis(&updated, vec, 2, s));
+        _ = mlx.mlx_array_free(buf.*);
+        buf.* = updated;
     }
 
     fn writeAtOffset(s: mlx.mlx_stream, buf: *mlx.mlx_array, offset: usize, new_chunk: mlx.mlx_array) !void {
