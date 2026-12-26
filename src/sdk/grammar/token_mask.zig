@@ -60,6 +60,8 @@ pub const TokenBytes = struct {
     /// Probe-able tokens legal anywhere in a JSON string body: no quote,
     /// backslash or control byte, stored in a SoA layout with precomputed byte lengths.
     string_plain: std.MultiArrayList(PlainToken).Slice,
+    /// Vocab-wide mask when every plain token fits in the string body.
+    plain_mask: []const bool,
     /// Maximum `len` across all entries in `string_plain` (0 when empty).
     max_plain_len: u32,
     /// The remaining probe-able tokens, walked individually inside a string,
@@ -77,6 +79,7 @@ pub const TokenBytes = struct {
             .by_first_multi = @splat(.empty),
             .second_off = @splat(@splat(0)),
             .string_plain = .empty,
+            .plain_mask = &.{},
             .max_plain_len = 0,
             .string_other = .empty,
             .arena = arena,
@@ -128,6 +131,8 @@ pub const TokenBytes = struct {
 
         var plain: std.MultiArrayList(PlainToken) = .empty;
         if (n_plain > 0) try plain.setCapacity(a, n_plain);
+        const plain_mask = try a.alloc(bool, bytes.len);
+        @memset(plain_mask, false);
         var other: std.MultiArrayList(ProbeToken) = .empty;
         if (n_other > 0) try other.setCapacity(a, n_other);
 
@@ -153,6 +158,7 @@ pub const TokenBytes = struct {
                 const tok_len = std.math.cast(u32, b.len) orelse return error.OutOfMemory;
                 std.debug.assert(tok_len > 0);
                 plain.appendAssumeCapacity(.{ .id = id32, .len = tok_len });
+                plain_mask[id] = true;
                 if (tok_len > max_plain_len) max_plain_len = tok_len;
             } else {
                 const tok_len: u32 = @intCast(b.len);
@@ -184,6 +190,7 @@ pub const TokenBytes = struct {
 
         self.probe_bytes = probe_buf;
         self.string_plain = plain.slice();
+        self.plain_mask = plain_mask;
         self.max_plain_len = max_plain_len;
         self.string_other = other.slice();
         return self;
@@ -287,15 +294,7 @@ pub fn buildMask(
         return .{ .allowed = @intCast(mask.len), .probed = 0 };
     }
 
-    @memset(mask, false);
     var count: u32 = 0;
-
-    if (token_bytes.eos_id) |eos| {
-        if (eos < mask.len and grammar.isComplete()) {
-            mask[eos] = true;
-            count += 1;
-        }
-    }
 
     // Outer snapshot — the per-token loop restores from this each iteration so
     // we don't pay for per-byte snap/restore inside the grammar.
@@ -306,14 +305,17 @@ pub fn buildMask(
     if (grammar.stringBodyRoom()) |room| {
         const ids = token_bytes.string_plain.items(.id);
         if (room >= token_bytes.max_plain_len) {
-            for (ids) |id| mask[id] = true;
+            @memcpy(mask, token_bytes.plain_mask);
             count += @intCast(ids.len);
-        } else if (room > 0) {
-            const lens = token_bytes.string_plain.items(.len);
-            for (ids, lens) |id, tok_len| {
-                const ok = tok_len <= room;
-                mask[id] = ok;
-                count += @intFromBool(ok);
+        } else {
+            @memset(mask, false);
+            if (room > 0) {
+                const lens = token_bytes.string_plain.items(.len);
+                for (ids, lens) |id, tok_len| {
+                    const ok = tok_len <= room;
+                    mask[id] = ok;
+                    count += @intFromBool(ok);
+                }
             }
         }
         const other_ids = token_bytes.string_other.items(.id);
@@ -327,6 +329,7 @@ pub fn buildMask(
             }
         }
     } else {
+        @memset(mask, false);
         // Two-level trie walk: a token is legal only if its first byte is,
         // and then only if its second byte is legal in the state the first
         // byte leaves behind. Single-byte tokens are decided by the first
@@ -341,7 +344,9 @@ pub fn buildMask(
             if (multi.len == 0) continue;
             try grammar.restoreFrom(snap);
             _ = try grammar.acceptByteFast(@intCast(b));
-            const second = try grammar.allowedBytes();
+            const after_first = try grammar.snapshot();
+            defer grammar.discardSnapshot(after_first);
+            const second = try grammar.allowedBytesFrom(after_first);
             const ids = multi.items(.id);
             const offs = multi.items(.off);
             const lens = multi.items(.len);
@@ -351,8 +356,14 @@ pub fn buildMask(
                 const lo = sec_off[c];
                 const hi = sec_off[c + 1];
                 for (ids[lo..hi], offs[lo..hi], lens[lo..hi]) |id, off, len| {
+                    // A two-byte spelling is already fully accepted by the trie walk.
+                    if (len == 2) {
+                        mask[id] = true;
+                        count += 1;
+                        continue;
+                    }
                     probed += 1;
-                    if (try probeToken(grammar, snap, token_bytes.probe_bytes[off..][0..len])) {
+                    if (try probeToken(grammar, after_first, token_bytes.probe_bytes[off + 1 ..][0 .. len - 1])) {
                         mask[id] = true;
                         count += 1;
                     }
@@ -362,6 +373,12 @@ pub fn buildMask(
     }
 
     try grammar.restoreFrom(snap);
+    if (token_bytes.eos_id) |eos| {
+        if (eos < mask.len and grammar.isComplete()) {
+            mask[eos] = true;
+            count += 1;
+        }
+    }
     return .{ .allowed = count, .probed = probed };
 }
 
@@ -706,4 +723,24 @@ test "TokenBytes SoA layout and bounded/unbounded/edge-bucket parity with bruteM
             try testing.expect(try g.acceptByte(byte));
         }
     }
+}
+
+test "buildMask: a complete two-byte prefix needs no token probe" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"array","items":{"type":"integer"}}
+    );
+    defer schema.deinit();
+    var grammar = try Grammar.init(testing.allocator, &schema);
+    defer grammar.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const bytes = try arena.allocator().dupe(?[]const u8, &.{ "[", "[0", "[1", "[]", "[x", "[12", "[1x" });
+    var tb = try TokenBytes.init(arena, bytes, null);
+    defer tb.deinit();
+
+    var mask: [7]bool = undefined;
+    const result = try buildMask(&grammar, &tb, &mask);
+    try testing.expectEqualSlices(bool, &.{ true, true, true, true, false, true, false }, &mask);
+    try testing.expectEqual(@as(u32, 2), result.probed);
+    try testing.expect(!grammar.isComplete());
 }

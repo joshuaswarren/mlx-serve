@@ -220,17 +220,20 @@ pub const Grammar = struct {
     /// Bitset of bytes that would be accepted by the grammar in its current state.
     /// Implemented by speculative trial: snapshot, try each byte, restore.
     pub fn allowedBytes(self: *Grammar) std.mem.Allocator.Error!ByteMask {
-        var mask = ByteMask.empty();
-        if (self.dead) return mask;
-
+        if (self.dead) return ByteMask.empty();
         const snap = try self.snapshot();
         defer self.discardSnapshot(snap);
+        return self.allowedBytesFrom(snap);
+    }
 
+    /// Try every next byte from a caller-owned snapshot and leave it restored.
+    pub fn allowedBytesFrom(self: *Grammar, snap: Snapshot) std.mem.Allocator.Error!ByteMask {
+        var mask = ByteMask.empty();
         var b: u16 = 0;
         while (b < 256) : (b += 1) {
             const byte: u8 = @intCast(b);
             try self.restoreFrom(snap);
-            if (try self.tryAdvance(byte)) {
+            if (try self.acceptByteFast(byte)) {
                 mask.add(byte);
             }
         }
