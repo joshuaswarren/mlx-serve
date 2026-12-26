@@ -1251,7 +1251,7 @@ test "Tokenizer buffered SentencePiece decode reuses the joined token allocation
     const a = testing.allocator;
     var tok = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
     defer tok.deinit();
-    for ([_][]const u8{ "\xe2\x96\x81zero", "\xe2", "\x96\x81one", " two", " space", "<0xE2>", "<0x96>", "<0x81>", "<0xFF>" }, 1..) |text, id| {
+    for ([_][]const u8{ "\xe2\x96\x81zero", "\xe2", "\x96\x81one", " two", " space", "<0xE2>", "<0x96>", "<0x81>", "<0xFF>", "\x96\x81" }, 1..) |text, id| {
         const dup = try a.dupe(u8, text);
         try tok.id_to_token.put(@intCast(id), dup);
         try tok.vocab.put(dup, @intCast(id));
@@ -1265,21 +1265,20 @@ test "Tokenizer buffered SentencePiece decode reuses the joined token allocation
     defer allocator.free(decoded);
     try testing.expectEqualStrings("zero one two", decoded);
 
-    const cases = [_]struct { ids: []const u32, strip: bool, expected: []const u8 }{
+    const cases = [_]struct { ids: []const u32, strip: bool, expected: []const u8, fallback: bool = false }{
         .{ .ids = &.{ 1, 2, 3, 4 }, .strip = false, .expected = " zero one two" },
+        .{ .ids = &.{ 2, 3, 2, 10 }, .strip = true, .expected = "one " },
         .{ .ids = &.{ 4, 2 }, .strip = true, .expected = "two\xe2" },
         .{ .ids = &.{ 99 }, .strip = true, .expected = "" },
+        .{ .ids = &.{ 6, 7, 8 }, .strip = true, .expected = "", .fallback = true },
+        .{ .ids = &.{ 6, 7, 8, 5, 9, 9, 4 }, .strip = true, .expected = " space\xef\xbf\xbd\xef\xbf\xbd two", .fallback = true },
     };
     for (cases) |case| {
+        tok.byte_fallback_decode = case.fallback;
         const output = try tok.decode(a, case.ids, case.strip);
         defer a.free(output);
         try testing.expectEqualStrings(case.expected, output);
     }
-
-    tok.byte_fallback_decode = true;
-    const fallback = try tok.decode(a, &.{ 6, 7, 8, 5, 9 }, true);
-    defer a.free(fallback);
-    try testing.expectEqualStrings(" space\xef\xbf\xbd", fallback);
 }
 
 test "Tokenizer.decodeAppend matches decode bit-for-bit across all tokenizer types with zero steady-state allocations" {
