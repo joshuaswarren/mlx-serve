@@ -45,6 +45,7 @@ pub const blocks = struct {
 test {
     _ = block;
     _ = blocks.decoder_attention;
+    _ = blocks.sliding;
     _ = @import("reader.zig");
     _ = @import("tp_test.zig");
     _ = span;

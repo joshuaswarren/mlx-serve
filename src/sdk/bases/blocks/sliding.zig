@@ -49,13 +49,18 @@ pub fn bandMask(parent: *Graph, q_len: c_int, kv_len: c_int, window: c_int) !Arr
     var t = parent.scope();
     defer t.deinit();
     const g = &t;
-    const causal = try causalMask(g, q_len, kv_len);
     const off = kv_len - q_len;
-    const rows = try g.reshape(try g.arange(@floatFromInt(off), @floatFromInt(off + q_len), 1, .int32), &.{ q_len, 1 });
+    const rows = try g.reshape(try g.arange(@floatFromInt(off), @floatFromInt(kv_len), 1, .int32), &.{ q_len, 1 });
     const cols = try g.reshape(try g.arange(0, @floatFromInt(kv_len), 1, .int32), &.{ 1, kv_len });
-    const too_far = try g.call(mlx.mlx_greater_equal, .{ try g.sub(rows, cols), try g.adopt(mlx.mlx_array_new_int(window)) });
-    const band = try g.where(too_far, try negInf(g), try g.scalar(0, .bfloat16));
-    return parent.keep(try g.add(causal, try g.reshape(band, &.{ 1, 1, q_len, kv_len })));
+
+    // One unsigned comparison implements 0 <= row - col < window. Future keys
+    // have a negative delta, which casts to a value above any positive i32 window.
+    // Do not build and add two separate q_len × kv_len additive masks.
+    const delta = try g.astype(try g.sub(rows, cols), .uint32);
+    const width = try g.astype(try g.adopt(mlx.mlx_array_new_int(@max(0, window))), .uint32);
+    const visible = try g.less(delta, width);
+    const mask = try g.where(visible, try g.scalar(0, .bfloat16), try negInf(g));
+    return parent.keep(try g.reshape(mask, &.{ 1, 1, q_len, kv_len }));
 }
 
 /// `bandMask`, built once per forward.
@@ -106,4 +111,32 @@ pub const SLIDING_TRIM_UNBOUNDED: usize = std.math.maxInt(usize);
 pub fn slidingTailSpan(window: u32, q_len: usize, max_width: usize) u32 {
     if (window == 0 or q_len == 0 or q_len > max_width) return 0;
     return window + @as(u32, @intCast(q_len)) - 1;
+}
+
+test "sliding bandMask: exact bf16 causal band for square and offset query blocks" {
+    const testing = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const cases = [_][3]c_int{
+        .{ 3, 3, 1 }, .{ 5, 5, 3 },  .{ 3, 11, 4 }, .{ 2, 9, 20 },
+        .{ 4, 6, 0 }, .{ 2, 4, -1 }, .{ 5, 3, 2 },  .{ 1, 9, 4 },
+    };
+    for (cases) |shape| {
+        const q, const kv, const width = shape;
+        var g = Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const mask = try bandMask(&g, q, kv, width);
+        try testing.expectEqualSlices(c_int, &.{ 1, 1, q, kv }, mlx.getShape(mask));
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(mask));
+        const floats = try g.astype(mask, .float32);
+        try ops.eval(floats);
+        const data = mlx.mlx_array_data_float32(floats) orelse return error.NoMaskData;
+        for (0..@intCast(q)) |i| {
+            for (0..@intCast(kv)) |j| {
+                const dist = kv - q + @as(c_int, @intCast(i)) - @as(c_int, @intCast(j));
+                const want: f32 = if (dist >= 0 and dist < width) 0 else -std.math.inf(f32);
+                try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(data[i * @as(usize, @intCast(kv)) + j])));
+            }
+        }
+    }
 }
