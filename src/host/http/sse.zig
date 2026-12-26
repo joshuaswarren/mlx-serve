@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const io_util = @import("../../sdk/util/io_util.zig");
+const log = @import("../../sdk/util/log.zig");
 const nowSecs = io_util.nowSecs;
 const nowMsMonotonic = io_util.nowMsMonotonic;
 
@@ -121,12 +122,37 @@ pub fn sendSSEChunk(
     timings_json: ?[]const u8,
     extras: ChunkExtras,
 ) !void {
+    return sendSSEChunkAt(allocator, stream, chat_id, nowSecs(stream.io), model_name, delta, finish, usage_json, timings_json, extras, log.isDebug());
+}
+
+fn sendSSEChunkAt(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    chat_id: i64,
+    created: i64,
+    model_name: []const u8,
+    delta: DeltaFields,
+    finish: ?Finish,
+    usage_json: ?[]const u8,
+    timings_json: ?[]const u8,
+    extras: ChunkExtras,
+    debug: bool,
+) !void {
+    // Tracing needs the whole JSON body; the bridge paths keep their write hooks.
+    if (!debug and stream.ollama_sink == null and stream.ws_mode == null) {
+        const w = stream.writer();
+        try w.writeAll("data: ");
+        try writeSSEChunk(w, chat_id, created, model_name, delta, finish, usage_json, timings_json, extras);
+        try w.writeAll("\n\n");
+        return stream.flush();
+    }
+
     var stack_buf: [4096]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
     var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
     defer out.deinit();
 
-    writeSSEChunk(&out.writer, chat_id, nowSecs(stream.io), model_name, delta, finish, usage_json, timings_json, extras) catch return error.OutOfMemory;
+    writeSSEChunk(&out.writer, chat_id, created, model_name, delta, finish, usage_json, timings_json, extras) catch return error.OutOfMemory;
 
     const chunk = out.written();
     logHttpSseData(chunk);
@@ -263,7 +289,7 @@ test "sendSSEPrefillProgressChunk: exact wire format, zero heap allocations" {
     try testing.expect(std.mem.endsWith(u8, raw, "3400}}\n\n"));
 }
 
-test "sendSSEChunk and sendSSEUsageChunk: zero heap allocations on normal chunks, exact wire format, and >4 KiB heap fallback" {
+test "sendSSEChunk and sendSSEUsageChunk: zero heap allocations on normal chunks and exact wire format" {
     const testing = std.testing;
     const a = testing.allocator;
     const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
@@ -324,23 +350,36 @@ test "sendSSEChunk and sendSSEUsageChunk: zero heap allocations on normal chunks
         defer a.free(raw);
         try testing.expect(std.mem.indexOf(u8, raw, "\"choices\":[],\"usage\":{\"prompt_tokens\":10},\"timings\":{\"predicted_n\":5}}") != null);
     }
+}
 
-    // 2. Payload > 4 KiB triggers heap fallback cleanly with zero leaks and exact JSON parity.
-    {
-        var big: [5000]u8 = @splat('A');
-        big[0] = '"';
-        big[2500] = '\n';
-        big[4999] = '\\';
-        const raw = try capture(a, struct {
-            fn run(conn: *Conn, al: std.mem.Allocator, s: []const u8) !void {
-                try sendSSEChunk(al, conn, 42, "m/test", .{ .role = null, .content = s }, null, null, null, .{});
-            }
-        }.run, .{ a, &big });
-        defer a.free(raw);
-        try testing.expect(std.mem.startsWith(u8, raw, "data: "));
-        try testing.expect(std.mem.endsWith(u8, raw, "\n\n"));
-        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw["data: ".len .. raw.len - 2], .{});
-        defer parsed.deinit();
-        try testing.expectEqualStrings(&big, parsed.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("content").?.string);
-    }
+test "sendSSEChunk: direct and buffered writes match across a socket-buffer boundary" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
+
+    const emit = struct {
+        fn run(conn: *Conn, al: std.mem.Allocator, text: []const u8, debug: bool) !void {
+            try sendSSEChunkAt(al, conn, 42, 1234, "m/test", .{ .role = null, .content = text }, null, null, null, .{}, debug);
+            try sendSSEChunkAt(al, conn, 42, 1235, "m/test", .{ .role = null, .content = null, .reasoning_content = "理由" }, .{ .reason = "stop" }, "{\"completion_tokens\":2}", "{\"predicted_n\":2}", .{ .logprobs_json = "{\"content\":[]}" }, debug);
+        }
+    }.run;
+
+    var big: [20 * 1024]u8 = @splat('A');
+    big[0] = '"';
+    big[big.len / 2] = '\n';
+    big[big.len - 1] = '\\';
+    const direct = try capture(a, emit, .{ testing.failing_allocator, &big, false });
+    defer a.free(direct);
+    const buffered = try capture(a, emit, .{ a, &big, true });
+    defer a.free(buffered);
+
+    try testing.expectEqualStrings(buffered, direct);
+    var frames = std.mem.splitSequence(u8, direct, "\n\n");
+    const frame = frames.next().?;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, frame["data: ".len..], .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(&big, parsed.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("content").?.string);
+    try testing.expect(std.mem.startsWith(u8, frames.next().?, "data: "));
+    try testing.expectEqualStrings("", frames.next().?);
+    try testing.expectEqual(@as(?[]const u8, null), frames.next());
 }
