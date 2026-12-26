@@ -17,8 +17,10 @@ pub fn category(cp: u21) Cat {
         if (cp >= '0' and cp <= '9') return .number;
         return .other;
     }
-    var lo: usize = 0;
-    var hi: usize = table.len;
+    const page = cp >> page_shift;
+    if (page >= page_offsets.len - 1) return .other;
+    var lo: usize = page_offsets[page];
+    var hi: usize = page_offsets[page + 1];
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const start: u21 = @intCast(table[mid] >> 24);
@@ -28,6 +30,7 @@ pub fn category(cp: u21) Cat {
             hi = mid;
         }
     }
+    // The predecessor can start in an earlier page and still cover cp.
     if (lo == 0) return .other;
     const entry = table[lo - 1];
     const start: u21 = @intCast(entry >> 24);
@@ -35,7 +38,38 @@ pub fn category(cp: u21) Cat {
     if (cp > end) return .other;
     const tag: u3 = @intCast(entry & 7);
     if (tag == 6) return if (((cp - start) & 1) == 0) .upper else .lower;
-    return @enumFromInt(tag);
+    return @fromBackingInt(@intCast(tag));
+}
+
+const page_shift = 10;
+const page_offsets = buildPageOffsets();
+
+/// Each offset counts ranges that start strictly before the page boundary.
+fn buildPageOffsets() [0x110000 / (1 << page_shift) + 1]u16 {
+    @setEvalBranchQuota(10_000);
+    var offsets: [0x110000 / (1 << page_shift) + 1]u16 = undefined;
+    var range: u16 = 0;
+    for (&offsets, 0..) |*offset, page| {
+        while (range < table.len and table[range] >> 24 < page << page_shift) range += 1;
+        offset.* = range;
+    }
+    return offsets;
+}
+
+test "Unicode category matches the packed ranges for every code point" {
+    const std = @import("std");
+    var range: usize = 0;
+    for (0..(@as(usize, 1) << 21)) |cp| {
+        while (range < table.len and cp > ((table[range] >> 3) & 0x1FFFFF)) range += 1;
+        const expected: Cat = if (cp < 0x80)
+            if (std.ascii.isUpper(@intCast(cp))) .upper else if (std.ascii.isLower(@intCast(cp))) .lower else if (std.ascii.isDigit(@intCast(cp))) .number else .other
+        else if (range < table.len and cp >= table[range] >> 24) cat: {
+            const tag: u3 = @truncate(table[range]);
+            const offset = cp - (table[range] >> 24);
+            break :cat if (tag == 6) (if (offset % 2 == 0) .upper else .lower) else @fromBackingInt(@intCast(tag));
+        } else .other;
+        try std.testing.expectEqual(expected, category(@intCast(cp)));
+    }
 }
 
 const table = [_]u64{
