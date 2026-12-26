@@ -12,6 +12,39 @@ const V_COUNT = 21;
 const T_COUNT = 28;
 const S_COUNT = 19 * V_COUNT * T_COUNT;
 
+// Only NFC-stable starters that cannot compose backwards can bypass normalization.
+const checked_codepoints = blk: {
+    @setEvalBranchQuota(100_000);
+    var last = @max(table.decomp[table.decomp.len - 1][0], table.ccc[table.ccc.len - 1][1], T_BASE + T_COUNT - 1);
+    for (table.comp) |e| last = @max(last, e[1]);
+    var bits: std.StaticBitSet(@as(usize, last) + 1) = .empty;
+    for (table.decomp) |e| bits.set(e[0]);
+    for (table.comp) |e| bits.unset(e[2]);
+    for (table.comp) |e| bits.set(e[1]);
+    for (table.ccc) |e| bits.setRangeValue(.{ .start = e[0], .end = @as(usize, e[1]) + 1 }, true);
+    bits.setRangeValue(.{ .start = V_BASE, .end = V_BASE + V_COUNT }, true);
+    bits.setRangeValue(.{ .start = T_BASE + 1, .end = T_BASE + T_COUNT }, true);
+    // A composite can also join backwards through its first decomposed code point.
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (table.comp) |e| {
+            if (!bits.isSet(e[0]) or bits.isSet(e[2])) continue;
+            bits.set(e[2]);
+            changed = true;
+        }
+    }
+    break :blk bits;
+};
+
+fn needsNormalization(view: std.unicode.Utf8View) bool {
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < @TypeOf(checked_codepoints).bit_length and checked_codepoints.isSet(cp)) return true;
+    }
+    return false;
+}
+
 /// `s` in NFC, or null when it is NFC already (always for ASCII) or not
 /// valid UTF-8 (left as is). Caller frees a non-null result.
 /// No composition takes an ASCII second and ASCII is class 0, so a text normalizes as its non-ASCII stretches do,
@@ -24,15 +57,17 @@ pub fn normalize(a: std.mem.Allocator, s: []const u8) !?[]u8 {
     while (true) {
         const start = at -| 1;
         const end = firstAt(s, at, false) orelse s.len;
-        if (!std.unicode.utf8ValidateSlice(s[start..end])) {
+        const view = std.unicode.Utf8View.init(s[start..end]) catch {
             out.deinit(a);
             return null;
-        }
-        if (try normalizeWhole(a, s[start..end])) |n| {
-            defer a.free(n);
-            try out.appendSlice(a, s[copied..start]);
-            try out.appendSlice(a, n);
-            copied = end;
+        };
+        if (needsNormalization(view)) {
+            if (try recompose(a, view)) |n| {
+                defer a.free(n);
+                try out.appendSlice(a, s[copied..start]);
+                try out.appendSlice(a, n);
+                copied = end;
+            }
         }
         at = firstAt(s, end, true) orelse break;
     }
@@ -57,12 +92,8 @@ fn firstAt(s: []const u8, from: usize, high: bool) ?usize {
     return null;
 }
 
-/// `normalize` of the whole of `s` at once.
-fn normalizeWhole(a: std.mem.Allocator, s: []const u8) !?[]u8 {
-    for (s) |b| {
-        if (b >= 0x80) break;
-    } else return null;
-    var view = std.unicode.Utf8View.init(s) catch return null;
+fn recompose(a: std.mem.Allocator, view: std.unicode.Utf8View) !?[]u8 {
+    const s = view.bytes;
     var cps: std.ArrayList(u21) = .empty;
     defer cps.deinit(a);
     var it = view.iterator();
@@ -184,6 +215,7 @@ test "nfc: composes, reorders marks, splits precomposed + mark, keeps exclusions
         .{ "\u{958}", "\u{915}\u{93C}" }, // composition exclusion stays split
         .{ "か\u{3099}", "が" },
         .{ "\u{1112}\u{1161}\u{11AB}", "한" },
+        .{ "\u{16D63}\u{16D68}", "\u{16D6A}" }, // the second code point can compose after decomposition
         .{ "\u{301}e", "\u{301}e" }, // a leading mark does not compose
     };
     for (cases) |c| {
@@ -194,6 +226,21 @@ test "nfc: composes, reorders marks, splits precomposed + mark, keeps exclusions
     // NFC already, ASCII, invalid UTF-8: unchanged, nothing allocated.
     for ([_][]const u8{ "déjà vu", "plain ascii", "한국어", "\xff\xfe" }) |s|
         try std.testing.expect((try normalize(a, s)) == null);
+}
+
+test "nfc: normalized multilingual starters need no allocations" {
+    try std.testing.expect((try normalize(
+        std.testing.failing_allocator,
+        "你好，世界! 안녕하세요. déjà vu — 日本語と絵文字🌍.",
+    )) == null);
+}
+
+test "nfc: normalize only changed stretches and ignore a wholly invalid input" {
+    const a = std.testing.allocator;
+    const got = (try normalize(a, "déjà + e\u{301} + 中文 + \u{1100}\u{1161} + 🌍")).?;
+    defer a.free(got);
+    try std.testing.expectEqualStrings("déjà + é + 中文 + 가 + 🌍", got);
+    try std.testing.expect((try normalize(a, "e\u{301} + 中文\xf0\x9f")) == null);
 }
 
 test "nfc: no composition takes an ASCII second, and ASCII has class 0 and no decomposition" {
@@ -207,9 +254,16 @@ test "nfc: no composition takes an ASCII second, and ASCII has class 0 and no de
 test "nfc: normalizing the non-ASCII stretches equals normalizing the whole text" {
     const a = std.testing.allocator;
     const pieces = [_][]const u8{
-        "a",       "e",         " ",          "\n",           "x1",     "\u{301}",  "\u{300}", "\u{323}", "\u{327}",
-        "\u{302}", "\u{E9}",    "\u{C5}",     "\u{212B}",     "\u{958}", "か",       "\u{3099}", "\u{1112}", "\u{1161}",
-        "\u{11AB}", "한",       "—",          "→",            "\u{1F600}", "\xff",   "\xe2\x80", "ß",       "\u{1EC7}",
+        "a",         "e",        " ",        "\n",       "x1",      "\u{301}", "\u{300}", "\u{323}", "\u{327}",
+        "\u{302}",   "\u{E9}",   "\u{C5}",   "\u{212B}", "\u{958}",
+        "か",
+        "\u{3099}",  "\u{1112}", "\u{1161}", "\u{11AB}",
+        "한",
+        "—",
+        "→",
+        "\u{1F600}", "\xff",     "\xe2\x80",
+        "ß",
+        "\u{1EC7}",
     };
     var prng = std.Random.DefaultPrng.init(0x0fc0);
     const r = prng.random();
@@ -225,7 +279,7 @@ test "nfc: normalizing the non-ASCII stretches equals normalizing the whole text
             n += p.len;
         }
         const s = buf[0..n];
-        const want = try normalizeWhole(a, s);
+        const want = if (std.unicode.Utf8View.init(s)) |view| try recompose(a, view) else |_| null;
         defer if (want) |w| a.free(w);
         const got = try normalize(a, s);
         defer if (got) |g| a.free(g);
