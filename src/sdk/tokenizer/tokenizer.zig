@@ -839,12 +839,28 @@ pub const Tokenizer = struct {
         }
         try flushByteRun(allocator, &result, &pending);
 
-        // Replace ▁ (0xE2 0x96 0x81) with space
-        var output: std.ArrayList(u8) = .empty;
-        defer output.deinit(allocator);
-        try appendSentencePieceBytes(allocator, &output, result.items);
-        const start: usize = if (strip_leading_space and output.items.len > 0 and output.items[0] == ' ') 1 else 0;
-        return allocator.dupe(u8, output.items[start..]);
+        // Metaspace replacement only shrinks the joined bytes, so the read cursor stays ahead.
+        const raw = result.items;
+        var read: usize = 0;
+        if (strip_leading_space and raw.len > 0) {
+            if (raw[0] == ' ') {
+                read = 1;
+            } else if (std.mem.startsWith(u8, raw, "\xe2\x96\x81")) {
+                read = 3;
+            }
+        }
+        var written: usize = 0;
+        while (read < raw.len) : (written += 1) {
+            if (read + 2 < raw.len and raw[read] == 0xE2 and raw[read + 1] == 0x96 and raw[read + 2] == 0x81) {
+                raw[written] = ' ';
+                read += 3;
+            } else {
+                raw[written] = raw[read];
+                read += 1;
+            }
+        }
+        result.items.len = written;
+        return result.toOwnedSlice(allocator);
     }
 
     // ── Byte-level BPE (GPT-2/Qwen3-style) ──
@@ -1229,6 +1245,42 @@ pub const Tokenizer = struct {
         try ids.append(allocator, unk);
     }
 };
+
+test "Tokenizer buffered SentencePiece decode reuses the joined token allocation" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+    defer tok.deinit();
+    for ([_][]const u8{ "\xe2\x96\x81zero", "\xe2", "\x96\x81one", " two", " space", "<0xE2>", "<0x96>", "<0x81>", "<0xFF>" }, 1..) |text, id| {
+        const dup = try a.dupe(u8, text);
+        try tok.id_to_token.put(@intCast(id), dup);
+        try tok.vocab.put(dup, @intCast(id));
+    }
+
+    var backing: [std.ArrayList(u8).growCapacity(32)]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&backing);
+    var one = testing.FailingAllocator.init(fixed.allocator(), .{ .fail_index = 1 });
+    const allocator = one.allocator();
+    const decoded = try tok.decode(allocator, &.{ 1, 2, 99, 3, 4 }, true);
+    defer allocator.free(decoded);
+    try testing.expectEqualStrings("zero one two", decoded);
+
+    const cases = [_]struct { ids: []const u32, strip: bool, expected: []const u8 }{
+        .{ .ids = &.{ 1, 2, 3, 4 }, .strip = false, .expected = " zero one two" },
+        .{ .ids = &.{ 4, 2 }, .strip = true, .expected = "two\xe2" },
+        .{ .ids = &.{ 99 }, .strip = true, .expected = "" },
+    };
+    for (cases) |case| {
+        const output = try tok.decode(a, case.ids, case.strip);
+        defer a.free(output);
+        try testing.expectEqualStrings(case.expected, output);
+    }
+
+    tok.byte_fallback_decode = true;
+    const fallback = try tok.decode(a, &.{ 6, 7, 8, 5, 9 }, true);
+    defer a.free(fallback);
+    try testing.expectEqualStrings(" space\xef\xbf\xbd", fallback);
+}
 
 test "Tokenizer.decodeAppend matches decode bit-for-bit across all tokenizer types with zero steady-state allocations" {
     const testing = std.testing;
