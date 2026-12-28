@@ -167,14 +167,7 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
 ///   4.  ?[^\s\p{L}\p{N}]+[\r\n/]*
 ///   5. \s*[\r\n]+   6. \s+(?!\S)   7. \s+
 /// UPPER = \p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}, LOWER = \p{Ll}\p{Lm}\p{Lo}\p{M} —
-/// caseless letters and marks belong to BOTH classes. Branches 1+2 collapse
-/// into one deterministic scan (greedy upper-run then greedy lower-run, ≥1
-/// letter total): for disjoint ASCII classes this reproduces the regex's
-/// backtracking exactly, and for the overlap classes every reachable match
-/// END coincides. Known gap: non-ASCII CASED letters (Cyrillic/Greek Lu/Ll)
-/// are treated caseless, so a mid-word case transition there doesn't split —
-/// same text, off-reference boundary; revisit with real Lu/Ll tables if a
-/// checkpoint's traffic warrants it.
+/// caseless letters and marks belong to BOTH classes.
 /// `strict_punct` (`.cased`): branch 4 is ` ?[\p{P}\p{S}]+[\r\n]*`, and a `\p{C}` run no branch takes
 /// is one piece, as HF keeps an unmatched span.
 const CasedMode = enum { llama3, cased };
@@ -422,36 +415,19 @@ fn isOtherCp(cp: u21) bool {
     };
 }
 
-/// UPPER class: \p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M} — ASCII exact, non-ASCII
-/// letters/marks caseless (in both classes; see llama3PreTokenize doc).
-fn llama3UpperClass(cp: u21) bool {
-    if (cp < 128) return cp >= 'A' and cp <= 'Z';
-    return isLetterOrMark(cp);
-}
-
-/// LOWER class: \p{Ll}\p{Lm}\p{Lo}\p{M}.
-fn llama3LowerClass(cp: u21) bool {
-    if (cp < 128) return cp >= 'a' and cp <= 'z';
-    return isLetterOrMark(cp);
-}
-
-/// Branches 1+2 of the llama3/tekken grammar. Returns the match end or null.
 fn llama3MatchWord(text: []const u8, start: usize, contractions: bool) ?usize {
     if (start >= text.len) return null;
-    var i = start;
-    const b0 = text[i];
-    // Optional single char that's NOT \r/\n/letter/digit (space and marks OK).
-    if (!letterAt(text, i) and !numAt(text, i) and b0 != '\r' and b0 != '\n') {
-        // Consume it only if letters actually follow (regex optionality).
-        const after = i + cpLenAt(text, i);
-        if (after >= text.len or !wordAt(text, after)) return null;
-        i = after;
-    }
-    const word_start = i;
-    // Greedy upper-run, then greedy lower-run; ≥1 letter total.
-    i = scanRunEnd(.upper, text, i);
+    const b = text[start];
+    const prefix = b < 0x80 and !ascii_class[b].word and !ascii_class[b].num and b != '\r' and b != '\n';
+    const word_start = if (prefix) start + 1 else start;
+    if (word_start == text.len or (text[word_start] < 0x80 and !ascii_class[text[word_start]].word)) return null;
+    var i = scanRunEnd(.upper, text, word_start);
     i = scanRunEnd(.lower, text, i);
-    if (i == word_start) return null;
+    // The two case classes are disjoint in ASCII. For Unicode, use Tekken's
+    // identical word branches to backtrack over marks and caseless letters.
+    if (i < text.len and text[i] >= 0x80) {
+        i = tekkenMatchWord(text, start) orelse return null;
+    }
     // Optional (?i) contraction suffix (Llama-3 / Flint; absent in Tekken).
     if (contractions and i < text.len and text[i] == '\'' and i + 1 < text.len) {
         const n1 = std.ascii.toLower(text[i + 1]);
@@ -658,20 +634,6 @@ inline fn numAt(text: []const u8, pos: usize) bool {
     return isDigit(c.cp);
 }
 
-inline fn llama3UpperAt(text: []const u8, pos: usize) bool {
-    const b = text[pos];
-    if (b < 0x80) return ascii_class[b].upper;
-    const c = decodeCodepoint(text, pos) orelse return false;
-    return isLetterOrMark(c.cp);
-}
-
-inline fn llama3LowerAt(text: []const u8, pos: usize) bool {
-    const b = text[pos];
-    if (b < 0x80) return ascii_class[b].lower;
-    const c = decodeCodepoint(text, pos) orelse return false;
-    return isLetterOrMark(c.cp);
-}
-
 inline fn punctAt(text: []const u8, pos: usize, strict: bool) bool {
     const b = text[pos];
     if (b < 0x80) {
@@ -740,8 +702,8 @@ fn scanRunEnd(comptime kind: RunKind, text: []const u8, start: usize) usize {
         const match = switch (kind) {
             .word => wordAt(text, i),
             .ws => wsAt(text, i),
-            .upper => llama3UpperAt(text, i),
-            .lower => llama3LowerAt(text, i),
+            .upper => text[i] < 0x80 and ascii_class[text[i]].upper,
+            .lower => text[i] < 0x80 and ascii_class[text[i]].lower,
             .punct => punctAt(text, i, false),
             .strict_punct => punctAt(text, i, true),
         };
@@ -1081,8 +1043,8 @@ test "pretokenize: ASCII table, 16-byte SIMD run scanners, and truncated UTF-8 b
         try testing.expectEqual(isLetterOrMark(cp), ascii_class[b].word);
         try testing.expectEqual(isWhitespaceCp(cp), ascii_class[b].ws);
         try testing.expectEqual(isDigit(cp), ascii_class[b].num);
-        try testing.expectEqual(llama3UpperClass(cp), ascii_class[b].upper);
-        try testing.expectEqual(llama3LowerClass(cp), ascii_class[b].lower);
+        try testing.expectEqual(std.ascii.isUpper(@intCast(b)), ascii_class[b].upper);
+        try testing.expectEqual(std.ascii.isLower(@intCast(b)), ascii_class[b].lower);
         try testing.expectEqual(isPunctClass(cp, true), ascii_class[b].strict_punct);
         try testing.expectEqual(isPunctClass(cp, false), !ascii_class[b].ws and !ascii_class[b].word and !ascii_class[b].num);
     }
@@ -1104,8 +1066,8 @@ test "pretokenize: ASCII table, 16-byte SIMD run scanners, and truncated UTF-8 b
                         const ok = switch (k) {
                             .word => isLetterOrMark(c.cp),
                             .ws => isWhitespaceCp(c.cp),
-                            .upper => llama3UpperClass(c.cp),
-                            .lower => llama3LowerClass(c.cp),
+                            .upper => c.cp < 128 and std.ascii.isUpper(@intCast(c.cp)),
+                            .lower => c.cp < 128 and std.ascii.isLower(@intCast(c.cp)),
                             .punct => isPunctClass(c.cp, false),
                             .strict_punct => isPunctClass(c.cp, true),
                         };
@@ -1192,13 +1154,15 @@ test "tekkenPreTokenize: right-to-left digit grouping for ASCII, multi-byte Unic
     try testing.expectEqualStrings("789", big_words.items[big_words.items.len - 1]);
 }
 
-test "tekkenPreTokenize: exact Unicode case-class boundaries (Cyrillic, Greek, Latin-Ext, titlecase, combining marks)" {
+test "pretokenize: Unicode word boundaries for Tekken, Muse and Flint" {
     const testing = std.testing;
     const a = testing.allocator;
 
     const Case = struct { input: []const u8, want: []const []const u8 };
     const cases = [_]Case{
         .{ .input = "МоскваРоссия", .want = &.{ "Москва", "Россия" } },
+        .{ .input = "ПроБизнес", .want = &.{ "Про", "Бизнес" } },
+        .{ .input = "¿QuéTal", .want = &.{ "¿Qué", "Tal" } },
         .{ .input = "книгаМосква", .want = &.{ "книга", "Москва" } },
         .{ .input = "ПриветМир", .want = &.{ "Привет", "Мир" } },
         .{ .input = "АБВгдеЁЖЗ", .want = &.{ "АБВгде", "ЁЖЗ" } },
@@ -1211,17 +1175,18 @@ test "tekkenPreTokenize: exact Unicode case-class boundaries (Cyrillic, Greek, L
         .{ .input = "e\u{0301}A", .want = &.{ "e\u{0301}", "A" } },
         .{ .input = "\u{0301}", .want = &.{"\u{0301}"} },
         .{ .input = " \u{0301}", .want = &.{" \u{0301}"} },
+        .{ .input = " abcdefghijklmnopÉcole", .want = &.{ " abcdefghijklmnop", "École" } },
     };
-    for (cases) |tc| {
-        var words: std.ArrayList([]const u8) = .empty;
-        defer {
-            for (words.items) |w| a.free(w);
-            words.deinit(a);
-        }
-        try tekkenPreTokenize(a, tc.input, &words);
-        try testing.expectEqual(tc.want.len, words.items.len);
-        for (tc.want, words.items) |w_want, w_got| {
-            try testing.expectEqualStrings(w_want, w_got);
+    for ([_]PretokStyle{ .tekken, .llama3, .cased }) |style| {
+        for (cases) |tc| {
+            var words: std.ArrayList([]const u8) = .empty;
+            defer {
+                for (words.items) |w| a.free(w);
+                words.deinit(a);
+            }
+            try styledPreTokenize(a, tc.input, style, 3, &words);
+            try testing.expectEqual(tc.want.len, words.items.len);
+            for (tc.want, words.items) |want, got| try testing.expectEqualStrings(want, got);
         }
     }
 }

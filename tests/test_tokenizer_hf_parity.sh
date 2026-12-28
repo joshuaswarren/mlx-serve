@@ -49,7 +49,11 @@ hf = Tokenizer.from_file(pack + "/tokenizer.json")
 diffs, total = [], 0
 for f in files:
     text = open(f, errors="replace").read()
-    text = "\n".join(c["text"] for c in json.loads(text)) if f.endswith(".json") else text[:40000]
+    if f.endswith(".json"):
+        text = "\n".join(c["text"] for c in json.loads(text))
+        text += "\nПроБизнес\nПриветМир's\nΑθήναΕλλάδα"
+    else:
+        text = text[:40000]
     req = urllib.request.Request(f"http://127.0.0.1:{port}/tokenize", json.dumps({"content": text, "add_special": False}).encode(),
                                  {"Content-Type": "application/json"})
     ours = json.load(urllib.request.urlopen(req, timeout=120))["tokens"]
