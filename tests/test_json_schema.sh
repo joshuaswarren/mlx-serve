@@ -274,6 +274,39 @@ else
 fi
 echo ""
 
+echo '--- Test 5: $ref to an empty definition name ---'
+RESULT=$(curl -sf "$BASE/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "mlx-serve",
+    "messages": [{"role": "user", "content": "Return {\"color\":\"red\"}."}],
+    "max_tokens": 64,
+    "temperature": 0,
+    "chat_template_kwargs": {"enable_thinking": false},
+    "response_format": {"type": "json_schema", "json_schema": {
+      "name": "palette",
+      "schema": {
+        "type": "object",
+        "properties": {"color": {"$ref": "#/$defs/"}},
+        "required": ["color"],
+        "additionalProperties": false,
+        "$defs": {"": {"const": "green"}}
+      }
+    }}
+  }')
+if [ -z "$RESULT" ]; then
+    run_test 'Empty $defs key constrains the color' "FAIL" "No response from chat completions"
+elif python3 -c '
+import json, sys
+content = json.load(sys.stdin)["choices"][0]["message"]["content"]
+sys.exit(json.loads(content) != {"color": "green"})
+' <<< "$RESULT"; then
+    run_test 'Empty $defs key constrains the color' "PASS" ""
+else
+    run_test 'Empty $defs key constrains the color' "FAIL" "$RESULT"
+fi
+echo ""
+
 echo "=== Summary ==="
 echo "Passed: $PASS / $TOTAL"
 if [ "$FAIL" -gt 0 ]; then

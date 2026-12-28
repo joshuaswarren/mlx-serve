@@ -134,9 +134,11 @@ fn parseRef(ctx: *Ctx, ref: []const u8) ParseError!*const Node {
 
 /// A local JSON pointer into the root's objects; anything else is unresolved.
 fn resolvePointer(root: std.json.Value, ref: []const u8) ?std.json.Value {
-    if (ref.len == 0 or ref[0] != '#') return null;
+    if (std.mem.eql(u8, ref, "#")) return root;
+    if (!std.mem.startsWith(u8, ref, "#/")) return null;
     var node = root;
-    var it = std.mem.tokenizeScalar(u8, ref[1..], '/');
+    // Each slash introduces a key, including the empty key in "#/".
+    var it = std.mem.splitScalar(u8, ref[2..], '/');
     while (it.next()) |escaped| {
         var buf: [256]u8 = undefined;
         var len: usize = 0;
@@ -650,6 +652,27 @@ test "a $ref pointer reads ~0 and ~1 and keeps any other ~ literally" {
     try testing.expectEqual(Kind.string, props[0].schema.kind);
     try testing.expectEqual(Kind.integer, props[1].schema.kind);
     try testing.expectEqual(Kind.boolean, props[2].schema.kind);
+}
+
+test "a local $ref keeps empty object keys in the pointer" {
+    var s = try parseStr(testing.allocator,
+        \\{"type":"object","properties":{
+        \\  "a":{"$ref":"#/"},"b":{"$ref":"#/$defs/"},"c":{"$ref":"#/$defs//items"}},
+        \\ "":{"type":"boolean"},"$defs":{"":{"type":"array","items":{"type":"integer"}},"items":{"type":"string"}}}
+    );
+    defer s.deinit();
+    const props = s.root.obj_properties;
+    try testing.expectEqual(Kind.boolean, props[0].schema.kind);
+    try testing.expectEqual(Kind.array, props[1].schema.kind);
+    try testing.expectEqual(Kind.integer, props[2].schema.kind);
+}
+
+test "a fragment without a leading slash is not a JSON pointer" {
+    var s = try parseStr(testing.allocator,
+        \\{"$ref":"#name","name":{"type":"integer"}}
+    );
+    defer s.deinit();
+    try testing.expectEqual(Kind.any, s.root.kind);
 }
 
 test "a $ref chain that never reaches a schema relaxes to any" {
