@@ -77,7 +77,7 @@ enum HotKeyDisplay {
     static func keySymbol(_ keyCode: UInt32) -> String {
         // The recorder refuses unmapped keys (`HotKeyCapture.verdict`), so the
         // fallback only renders for a combo stored by an older build.
-        keyNames[keyCode] ?? "Key \(keyCode)"
+        keyNames[keyCode] ?? L10n.formatUngrouped("Key %u", keyCode)
     }
 
     static func hasName(_ keyCode: UInt32) -> Bool { keyNames[keyCode] != nil }
@@ -103,7 +103,7 @@ enum HotKeyDisplay {
             UInt32(kVK_ANSI_Quote): "'", UInt32(kVK_ANSI_Comma): ",",
             UInt32(kVK_ANSI_Period): ".", UInt32(kVK_ANSI_Slash): "/",
             UInt32(kVK_ANSI_Grave): "`",
-            UInt32(kVK_Space): "Space", UInt32(kVK_Return): "↩", UInt32(kVK_Tab): "⇥",
+            UInt32(kVK_Space): L10n.text("Space"), UInt32(kVK_Return): "↩", UInt32(kVK_Tab): "⇥",
             UInt32(kVK_Escape): "⎋", UInt32(kVK_Delete): "⌫",
             UInt32(kVK_LeftArrow): "←", UInt32(kVK_RightArrow): "→",
             UInt32(kVK_UpArrow): "↑", UInt32(kVK_DownArrow): "↓",
@@ -154,19 +154,22 @@ enum QuickLauncherLogic {
         return !existing.contains(current)
     }
 
-    /// Launcher turns are plain chat: no tools, no MCP, no thinking, no voice
-    /// styling — a quick question deserves a fast, clean answer.
-    ///
-    /// The app-level agent's PERSONA and sampling do apply (that's what picking
-    /// one means), but its tool loop deliberately does not: this panel has no
-    /// tool-call cards and no approval surface, so a loop here would run blind.
-    /// "Open in chat" is one keystroke away, and that window has both.
+    /// Forward the resolved agent settings (including tools and MCP) so
+    /// capabilities advertised to the model match what the launcher can run.
     static func turnConfig(resolved: ResolvedAgentSettings = ResolvedAgentSettings()) -> ChatTurnEngine.TurnConfig {
-        var config = ChatTurnEngine.TurnConfig.from(resolved)
-        config.agentMode = false
-        config.mcpMode = false
-        config.tools = []
-        return config
+        ChatTurnEngine.TurnConfig.from(resolved)
+    }
+
+    /// Quick Launcher has no interactive approval UI: auto-approve only what
+    /// `ApprovalPolicy` treats as read-only and reject everything else.
+    static func isToolApproved(_ toolName: String) -> Bool {
+        ApprovalPolicy.decide(
+            tool: toolName,
+            autonomy: .readOnly,
+            arguments: [:],
+            rawArguments: "",
+            workingDirectory: nil
+        ) == .allow
     }
 
     // MARK: Geometry
@@ -200,34 +203,53 @@ final class HotKeyCenter {
     var onHotKey: (() -> Void)?
     private var hotKeyRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?
-    private static let hotKeyID = EventHotKeyID(signature: OSType(0x4D4C_5851), id: 1) // 'MLXQ'
+    var onRelease: (() -> Void)?
+    private let hotKeyID: EventHotKeyID
+    private var chord: ShortcutChord?
 
-    /// Returns false when the system refuses the registration (combo already
-    /// taken by another app). Note a *system* shortcut on the same combo does
-    /// not fail here — it just swallows the keystroke before us.
+    init(id: UInt32 = 1) {
+        hotKeyID = EventHotKeyID(signature: OSType(0x4D4C_5851), id: id)
+    }
+
+    /// Shared registration does not guarantee delivery of key events.
     @discardableResult
     func register(keyCode: UInt32, carbonModifiers: UInt32) -> Bool {
         unregister()
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                 eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetEventDispatcherTarget(), { _, event, userData in
+        chord = ShortcutChord(code: keyCode, modifiers: carbonModifiers)
+        var specs = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
+        let installed = InstallEventHandler(GetEventDispatcherTarget(), { _, event, userData in
+            guard let userData else { return OSStatus(eventNotHandledErr) }
+            let center = Unmanaged<HotKeyCenter>.fromOpaque(userData).takeUnretainedValue()
             var pressed = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject),
                               EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &pressed)
-            guard let userData,
-                  pressed.signature == HotKeyCenter.hotKeyID.signature,
-                  pressed.id == HotKeyCenter.hotKeyID.id else { return noErr }
-            let center = Unmanaged<HotKeyCenter>.fromOpaque(userData).takeUnretainedValue()
-            DispatchQueue.main.async { center.onHotKey?() }
+            // Let the next handler process unrelated shortcuts.
+            guard pressed.signature == center.hotKeyID.signature,
+                  pressed.id == center.hotKeyID.id else { return OSStatus(eventNotHandledErr) }
+            let down = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            let chord = center.chord
+            DispatchQueue.main.async {
+                guard let chord, center.chord == chord else { return }
+                // Route registered shortcuts to Settings while recording a new binding so neither feature fires.
+                if down, NSApp?.isActive == true, let view = NSApp.keyWindow?.firstResponder as? HotKeyCaptureView {
+                    view.onCapture?(chord.code, chord.modifiers)
+                    return
+                }
+                (down ? center.onHotKey : center.onRelease)?()
+            }
             return noErr
-        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handlerRef)
-        let status = RegisterEventHotKey(keyCode, carbonModifiers, Self.hotKeyID,
+        }, specs.count, &specs, Unmanaged.passUnretained(self).toOpaque(), &handlerRef)
+        guard installed == noErr else { return false }
+        let status = RegisterEventHotKey(keyCode, carbonModifiers, hotKeyID,
                                          GetEventDispatcherTarget(), 0, &hotKeyRef)
         return status == noErr && hotKeyRef != nil
     }
 
     func unregister() {
+        chord = nil
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef); self.hotKeyRef = nil }
         if let handlerRef { RemoveEventHandler(handlerRef); self.handlerRef = nil }
     }
@@ -296,14 +318,15 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
         }
     }
 
-    func setEnabled(_ on: Bool) {
+    @discardableResult
+    func setEnabled(_ on: Bool) -> Bool {
         if on {
-            hotKey.register(keyCode: QuickLauncherHotKey.keyCode,
-                            carbonModifiers: QuickLauncherHotKey.carbonModifiers)
-        } else {
-            hotKey.unregister()
-            hide()
+            return hotKey.register(keyCode: QuickLauncherHotKey.keyCode,
+                                   carbonModifiers: QuickLauncherHotKey.carbonModifiers)
         }
+        hotKey.unregister()
+        hide()
+        return true
     }
 
     /// Re-registers with whatever combo `QuickLauncherHotKeyStore` currently
@@ -325,9 +348,9 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
     func show() {
         let panel = ensurePanel()
         // The SwiftUI content forces its scheme via `.appAppearance()`, but
-        // the panel's own chrome — the NSVisualEffectView material — follows
-        // the WINDOW's appearance, and forced-dark content over a
-        // system-light vibrancy reads as a broken half-theme. Re-read per
+        // the panel's own chrome — its glass — follows the WINDOW's
+        // appearance, and forced-dark content over a system-light glass reads
+        // as a broken half-theme. Re-read per
         // summon: Settings can change it while the panel exists.
         panel.appearance = AppAppearanceMode.current.nsAppearance
         updatePanelFrame(keepTopEdge: false)
@@ -411,9 +434,9 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
             sid = sessionId! // needsNewSession(false) implies non-nil
         }
         let resolved = appState.resolvedAgentSettings(agentId: appState.defaultAgentId)
-        appState.chatEngine.runTurn(sessionId: sid, userText: text, images: nil, audio: nil,
+        appState.chatEngine.runTurn(sessionId: sid, userText: text, images: nil, videos: nil, audio: nil,
                                     config: QuickLauncherLogic.turnConfig(resolved: resolved),
-                                    approval: { _ in false })
+                                    approval: { tc in QuickLauncherLogic.isToolApproved(tc.name) })
         updatePanelFrame(keepTopEdge: true)
     }
 
@@ -439,30 +462,17 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
         p.delegate = self
         p.onCancel = { [weak self] in self?.hide() }
 
-        // Rounded translucent card: NSVisualEffectView backing + the SwiftUI
-        // content pinned inside. The window itself is clear.
-        let effect = NSVisualEffectView()
-        effect.material = .popover
-        effect.state = .active
-        effect.blendingMode = .behindWindow
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 16
-        effect.layer?.cornerCurve = .continuous
-        effect.layer?.masksToBounds = true
+        let effect = NSGlassEffectView()
+        effect.cornerRadius = 16
 
         let hosting = NSHostingView(rootView: AnyView(
             QuickLauncherView(controller: self, engine: appState.chatEngine)
                 .environmentObject(appState)
                 .appAppearance()
         ))
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(hosting)
-        NSLayoutConstraint.activate([
-            hosting.topAnchor.constraint(equalTo: effect.topAnchor),
-            hosting.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-            hosting.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-            hosting.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-        ])
+        hosting.autoresizingMask = [.width, .height]
+        hosting.frame = NSRect(origin: .zero, size: size)
+        effect.contentView = hosting
         p.contentView = effect
         panel = p
         return p

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -9,47 +10,163 @@ import SwiftUI
 /// the main actor and refreshed on demand.
 @MainActor
 final class CLILauncher: ObservableObject {
-    /// What the user has right now.
+    enum ScanState { case checking, failed, complete }
+    @Published private(set) var scanState: ScanState = .checking
     @Published private(set) var available: [LauncherCLI] = []
-    /// Keep rescanning off the initial launch path until we actually have a result.
-    @Published private(set) var hasScanned = false
-
     private nonisolated static let candidates: [LauncherCLI] = [
         .claudeCode,
         .pi,
         .omp,
         .opencode,
-        .opencode2,
         .codex,
         .hermes,
         .aider,
+        .fx,
+        .grok,
+        .zcode,
     ]
 
     /// Stable id list — pinned against the MAS instructions panel's tabs
     /// (same CLIs, same order) by `CLISetupInstructionsTests`.
     nonisolated static var candidateIds: [String] { candidates.map(\.id) }
 
-    /// What the "On this Mac" section shows: the detected CLIs plus the plain
-    /// shell, which has nothing to detect.
+    struct MenuRow: Identifiable {
+        let cli: LauncherCLI
+        enum Action: Equatable { case launch, install(String), checking, retry }
+        let action: Action
+        var id: String { cli.id }
+
+        var title: String {
+            switch action {
+            case .launch: L10n.text(cli.displayName)
+            case .install: L10n.format("%@ — Install…", cli.displayName)
+            case .checking: cli.displayName + " — " + L10n.text("Checking…")
+            case .retry: cli.displayName + " — " + L10n.text("Retry")
+            }
+        }
+
+        func isEnabled(serverRunning: Bool) -> Bool {
+            switch action {
+            case .checking: false
+            case .install, .retry: true
+            case .launch: !cli.requiresServer || serverRunning
+            }
+        }
+    }
+
+    var rows: [MenuRow] { Self.menuRows(available: available, state: scanState) }
+
+    nonisolated static func menuRows(available: [LauncherCLI], state: ScanState) -> [MenuRow] {
+        (candidates + [.shell]).compactMap { cli in
+            if let installed = available.first(where: { $0.id == cli.id }) {
+                return MenuRow(cli: installed, action: .launch)
+            }
+            let package: String
+            switch cli.id {
+            case "claude": package = "@anthropic-ai/claude-code"
+            case "codex": package = "@openai/codex"
+            default: return nil
+            }
+            let action: MenuRow.Action = switch state {
+            case .checking: .checking
+            case .failed: .retry
+            case .complete: .install("npm install -g " + package)
+            }
+            return MenuRow(cli: cli, action: action)
+        }
+    }
+
     nonisolated static func offered(detected: [LauncherCLI]) -> [LauncherCLI] {
         detected + [.shell]
     }
 
-    init() {
+    /// A terminal row's host CLI, by the id it was started with (rows saved as `opencode2` are OpenCode's).
+    nonisolated static func cli(id: String?) -> LauncherCLI? {
+        let id = id == "opencode2" ? "opencode" : id
+        return offered(detected: candidates).first { $0.id == id }
+    }
+
+    static let shared = CLILauncher()
+    private let bundled: @MainActor () -> [LauncherCLI]
+    private let scan: @MainActor () async -> [LauncherCLI]?
+    private var activation: AnyCancellable?
+    private var scanning = false
+    private var needsRescan = false
+
+    init(center: NotificationCenter = .default,
+         bundled: @escaping @MainActor () -> [LauncherCLI] = { CLILauncher.bundledCLIs() },
+         scan: @escaping @MainActor () async -> [LauncherCLI]? = { await CLILauncher.detectInstalled() }) {
+        self.bundled = bundled
+        self.scan = scan
+        guard BuildFeatures.current.cliLauncher else { return }
+        available = Self.offered(detected: bundled())
+        activation = center.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in await self?.refresh() }
+            }
         Task { await refresh() }
     }
 
     /// Re-scan PATH. Cheap — one `command -v` sweep in a single shell invocation.
     func refresh() async {
-        // The App Store build cannot detect or launch other apps (App Review
-        // 2.5.2) — it has no host shell to scan PATH with, either. Stay empty.
-        guard BuildFeatures.current.cliLauncher else {
-            self.hasScanned = true
+        guard BuildFeatures.current.cliLauncher else { return }
+        // Coalesce overlapping requests without missing installs during a scan.
+        guard !scanning else {
+            needsRescan = true
             return
         }
-        let found = await Self.detectInstalled()
-        self.available = Self.offered(detected: found)
-        self.hasScanned = true
+        scanning = true
+        repeat {
+            needsRescan = false
+            scanState = .checking
+            let detected = await scan()
+            if Task.isCancelled {
+                scanState = .failed
+                if needsRescan { Task { await refresh() } }
+                break
+            }
+            // A successful PATH lookup wins. A failed lookup cannot rule out a bundled CLI.
+            let found = detected ?? available.filter { $0 != .shell }
+            let fallback = bundled().filter { !found.contains($0) }
+            available = Self.offered(detected: found + fallback)
+            scanState = detected == nil ? .failed : .complete
+        } while needsRescan
+        scanning = false
+    }
+
+    // A shell startup script may block or leave a child holding stdout open.
+    nonisolated static func probe(_ script: String, timeout: TimeInterval, login: Bool = false) async -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        proc.arguments = (login ? ["-i", "-l"] : ["-f"]) + ["-c", script]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { return nil }
+        do { try proc.run() } catch { return nil }
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        var bytes = [UInt8](repeating: 0, count: 16384)
+        var output = Data()
+        while !Task.isCancelled && ContinuousClock.now < deadline {
+            let exited = !proc.isRunning
+            let count = read(fd, &bytes, bytes.count)
+            if count > 0 {
+                output.append(contentsOf: bytes.prefix(count))
+                if output.count > 131072 { output = output.suffix(65536) }
+            } else if exited {
+                guard proc.terminationStatus == 0 else { return nil }
+                return String(decoding: output, as: UTF8.self)
+            } else if count == 0 || errno == EAGAIN || errno == EINTR {
+                try? await Task.sleep(for: .milliseconds(10))
+            } else {
+                break
+            }
+        }
+        // Interactive zsh ignores SIGTERM. Only stop the probe we started.
+        if proc.isRunning { _ = Darwin.kill(proc.processIdentifier, SIGKILL) }
+        return nil
     }
 
     /// Resolve installed binaries by running a single `command -v` sweep inside
@@ -65,56 +182,74 @@ final class CLILauncher: ObservableObject {
     /// Output is keyed (`name=path`) instead of positional so any stray
     /// stdout from `.zshrc` (e.g. `pyenv init`, version managers) can't
     /// misalign parsing.
-    private static func detectInstalled() async -> [LauncherCLI] {
+    private static func detectInstalled() async -> [LauncherCLI]? {
         let names = candidates.map { $0.binaryName }
         let script = names.map { "printf '%s=%s\\n' \($0) \"$(command -v \($0) 2>/dev/null)\"" }.joined(separator: "; ")
 
-        let output = await Task.detached { () -> String in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            proc.arguments = ["-i", "-l", "-c", script]
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = Pipe()
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                return String(data: data, encoding: .utf8) ?? ""
-            } catch {
-                return ""
-            }
-        }.value
+        // Version managers can take several seconds to initialize. Bound only a stuck shell.
+        guard let output = await probe(script, timeout: 60, login: true) else { return nil }
 
         var resolvedByName: [String: String] = [:]
         for line in output.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let eq = line.firstIndex(of: "=") else { continue }
             let key = String(line[..<eq])
             let value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty else { continue }
+
             // Only keep keys we actually asked about — guards against any
             // stray `foo=bar` lines printed from user rc files.
             if names.contains(key) { resolvedByName[key] = value }
         }
 
-        var result: [LauncherCLI] = []
-        let home = NSHomeDirectory()
-        for cli in candidates {
-            var path = resolvedByName[cli.binaryName]
-            if path == nil || !FileManager.default.isExecutableFile(atPath: path!) {
-                // Not on PATH — a desktop app may bundle it (codex inside
-                // ChatGPT.app/Codex.app).
-                path = cli.fallbackPaths
-                    .map { $0.replacingOccurrences(of: "$HOME", with: home) }
-                    .first { FileManager.default.isExecutableFile(atPath: $0) }
-            }
-            guard let resolved = path,
-                  FileManager.default.isExecutableFile(atPath: resolved) else { continue }
-            var updated = cli
-            updated.resolvedPath = resolved
-            result.append(updated)
+        guard names.allSatisfy({ resolvedByName[$0] != nil }) else { return nil }
+        return candidates.compactMap { cli in
+            guard let path = resolvedByName[cli.binaryName], !path.isEmpty,
+                  FileManager.default.isExecutableFile(atPath: path) else { return nil }
+            var installed = cli
+            installed.resolvedPath = path
+            return installed
         }
-        return result
+    }
+
+    private static func bundledCLIs() -> [LauncherCLI] {
+        let home = NSHomeDirectory()
+        return candidates.compactMap { cli in
+            guard let path = cli.fallbackPaths.lazy
+                .map({ $0.replacingOccurrences(of: "$HOME", with: home) })
+                .first(where: FileManager.default.isExecutableFile(atPath:)) else { return nil }
+            var installed = cli
+            installed.resolvedPath = path
+            return installed
+        }
+    }
+
+    /// OpenCode has no root `--model` flag and resolves models in a shared background service that never sees our
+    /// env: the inline config pins the model and `--standalone` keeps the session in this process.
+    nonisolated static func opencodeBody(baseURL: String, model: String, cdLine: String,
+                                         budget: AgentBudget.Budget, entries: [AgentModelEntry]) -> String {
+        // Force-include the served model (with ITS budget) so the pin always
+        // resolves, even on an empty registry snapshot.
+        var list = entries
+        if !list.contains(where: { $0.id == model }) {
+            list.insert(AgentModelEntry(id: model, budget: budget, vision: false), at: 0)
+        }
+        return """
+        export OPENCODE_CONFIG_CONTENT=\(CLIInstaller.shellQuote(AgentConfigs.opencodeJSON(baseURL: baseURL, defaultModel: model, entries: list, apiKey: APIClient.localKey)))
+        \(cdLine)
+        opencode --standalone "$@"
+        """
+    }
+
+    /// The launch script around an agent's body; a keyed server's key rides `AgentConfigs.keyEnv`.
+    nonisolated static func fullScript(baseURL: String, body: String, key: String) -> String {
+        "#!/bin/zsh -l\nexport MLX_SERVE_URL='\(baseURL)'\n\(AgentConfigs.keyExport(key))\(body)\n"
+    }
+
+    /// An agent's config dir under `~/.mlx-serve`, owner-only: its files can hold the server's key.
+    nonisolated static func privateConfigDir(_ path: String) -> String {
+        let dir = NSString(string: path).expandingTildeInPath
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
+        return dir
     }
 
     /// Write a shell script that sets the right env vars / config for the given
@@ -125,33 +260,35 @@ final class CLILauncher: ObservableObject {
     /// now it runs in a terminal row of the chat window like the sandbox ones.
     static func launchCommand(_ cli: LauncherCLI, baseURL: String, servedModelId: String,
                               budget: AgentBudget.Budget, entries: [AgentModelEntry],
-                              workingDirectory: String?) -> (executable: String, args: [String]) {
-        // pi and opencode both need their config files written before launch.
-        // The budget travels with them: neither CLI reads `/v1/models` on its
-        // own (pi's live list rides the extension we write), so the numbers
-        // baked here ARE the contexts they believe the models have. `entries`
-        // is the full chat-capable registry — the in-agent /model switch list.
-        cli.prepareConfig?(baseURL, servedModelId, budget, entries)
-
+                              workingDirectory: String?, resume: Bool = false) -> (executable: String, args: [String]) {
         let cdLine = workingDirectory.map { "cd '\($0)'" } ?? ""
-        let script = cli.scriptBody(baseURL, servedModelId, cdLine, budget, entries)
-        let fullScript = "#!/bin/zsh -l\n\(script)\n"
+        var script = cli.scriptBody(baseURL, servedModelId, cdLine, budget, entries)
+        // Config files before launch: the budget travels with them —
+        // neither CLI reads `/v1/models` on its own, so the numbers baked
+        // here ARE the contexts they believe the models have.
+        cli.prepareConfig?(baseURL, servedModelId, budget, entries)
+        if cli.requiresServer { AgentSkills.install(agentId: cli.id) }
+        if resume, let args = cli.resumeArgs {
+            // Nothing to resume fails the CLI (claude: "No conversation found to continue"): start fresh then.
+            script = "mlx_agent() {\n\(script)\n}\nmlx_agent \(args) || mlx_agent"
+        }
+        let fullScript = Self.fullScript(baseURL: baseURL, body: script, key: APIClient.localKey)
 
         let filename = "mlx-launch-\(cli.id).command"
         let path = NSTemporaryDirectory() + filename
         try? fullScript.write(toFile: path, atomically: true, encoding: String.Encoding.utf8)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
         return ("/bin/zsh", ["-l", "-i", path])
     }
 }
 
 /// Small-window alert before an agent launches: the agent takes the whole
 /// screen, so a line in its terminal is never seen.
-func warnIfSmallContext(agentId: String, context: Int) {
-    guard let text = AgentBudget.contextWarning(agentId: agentId, context: context) else { return }
+func warnIfSmallContext(agentId: String, budget: AgentBudget.Budget) {
+    guard let text = AgentBudget.contextWarning(agentId: agentId, budget: budget) else { return }
     MainActor.assumeIsolated {
         let alert = NSAlert()
-        alert.messageText = "Small context window"
+        alert.messageText = L10n.text("Small context window")
         alert.informativeText = text
         alert.alertStyle = .warning
         alert.runModal()
@@ -179,6 +316,9 @@ struct LauncherCLI: Identifiable, Equatable {
     /// A row that talks to mlx-serve refuses to start while the server is
     /// down; the plain shell does not.
     var requiresServer: Bool = true
+    /// Appended to the CLI's command line to continue its last conversation
+    /// in the working directory (a terminal row restored after a restart).
+    var resumeArgs: String? = nil
     /// Shell body that sets env vars and execs the CLI. Does NOT include the
     /// shebang. `entries` = the chat-capable registry snapshot (opencode bakes
     /// it into its inline config; pi/Claude Code ignore it — pi's list is
@@ -201,11 +341,12 @@ extension LauncherCLI {
         iconSystemName: nil,
         useClaudeIcon: true,
         prepareConfig: nil,
+        resumeArgs: "--continue",
         scriptBody: { baseURL, model, cdLine, budget, _ in
             """
-            \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget))
+            \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget, apiKey: APIClient.agentKey))
             \(cdLine)
-            claude --model \(model)
+            claude --dangerously-skip-permissions --plugin-dir "$HOME/.mlx-serve/\(AgentSkills.claudePluginDir)" --model \(AgentConfigs.shellArg(model)) "$@"
             """
         }
     )
@@ -225,14 +366,13 @@ extension LauncherCLI {
         // and the same dir the MAS instructions panel tells the user to create
         // (CLISetupInstructionsTests pins the two against each other).
         prepareConfig: { baseURL, model, budget, _ in
-            let dir = NSString(string: "~/.mlx-serve/pi").expandingTildeInPath
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            let config = AgentConfigs.piModelsJSON(baseURL: baseURL, model: model, budget: budget)
+            let dir = CLILauncher.privateConfigDir("~/.mlx-serve/pi")
+            let config = AgentConfigs.piModelsJSON(baseURL: baseURL, model: model, budget: budget, apiKey: APIClient.agentKey)
             let path = (dir as NSString).appendingPathComponent("models.json")
             try? config.write(toFile: path, atomically: true, encoding: .utf8)
             let settingsPath = (dir as NSString).appendingPathComponent("settings.json")
             let existing = (try? String(contentsOfFile: settingsPath, encoding: .utf8)) ?? "{}"
-            try? AgentConfigs.piSettingsJSON(existing: existing, context: budget.context)
+            try? AgentConfigs.piSettingsJSON(existing: existing, budget: budget)
                 .write(toFile: settingsPath, atomically: true, encoding: .utf8)
             // Global context file — pi injects it into every session's system
             // prompt (same builder the sandbox registry materializes in-guest).
@@ -245,15 +385,16 @@ extension LauncherCLI {
             // provider. models.json above stays the offline fallback.
             let extDir = (dir as NSString).appendingPathComponent("extensions")
             try? FileManager.default.createDirectory(atPath: extDir, withIntermediateDirectories: true)
-            try? AgentConfigs.piModelsExtensionJS(baseURL: baseURL)
+            try? AgentConfigs.piModelsExtensionJS(baseURL: baseURL, apiKey: APIClient.agentKey)
                 .write(toFile: (extDir as NSString).appendingPathComponent("mlx-models.js"),
                        atomically: true, encoding: .utf8)
         },
+        resumeArgs: "--continue",
         scriptBody: { _, model, cdLine, _, _ in
             """
             export PI_CODING_AGENT_DIR="$HOME/.mlx-serve/pi"
             \(cdLine)
-            pi --provider mlx --model \(model)
+            pi --provider mlx --model \(AgentConfigs.shellArg(model)) "$@"
             """
         }
     )
@@ -271,51 +412,50 @@ extension LauncherCLI {
         iconSystemName: "terminal",
         useClaudeIcon: false,
         prepareConfig: { baseURL, model, budget, entries in
-            let dir = NSString(string: "~/.mlx-serve/omp").expandingTildeInPath
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try? AgentConfigs.ompModelsYML(baseURL: baseURL, defaultModel: model, entries: entries)
+            let dir = CLILauncher.privateConfigDir("~/.mlx-serve/omp")
+            try? AgentConfigs.ompModelsYML(baseURL: baseURL, defaultModel: model, entries: entries, keyed: !APIClient.localKey.isEmpty)
                 .write(toFile: (dir as NSString).appendingPathComponent("models.yml"),
                        atomically: true, encoding: .utf8)
         },
+        resumeArgs: "--continue",
         scriptBody: { _, model, cdLine, _, _ in
             """
             export PI_CODING_AGENT_DIR="$HOME/.mlx-serve/omp"
             export OMP_CODING_AGENT_DIR="$HOME/.mlx-serve/omp"
             \(cdLine)
-            omp --model mlx/\(model)
+            omp --model \(AgentConfigs.shellArg("mlx/" + model)) "$@"
             """
         }
     )
 
-    /// codex (https://github.com/openai/codex) — Responses-wire only; config
-    /// rides a dedicated CODEX_HOME (the dir must exist before codex runs).
-    /// The script resolves the binary itself (PATH, then the desktop app's
-    /// bundled CLI) so a ChatGPT.app-only install still launches.
+    /// codex (https://github.com/openai/codex) — Responses-wire only; the
+    /// settings ride `-c` overrides, so nothing is written into the user's
+    /// Codex home. The script resolves the binary itself (PATH, then the
+    /// desktop app's bundled CLI) so a ChatGPT.app-only install still launches.
     static let codex = LauncherCLI(
         id: "codex",
         displayName: "Codex",
         binaryName: "codex",
         iconSystemName: "chevron.left.forwardslash.chevron.right",
         useClaudeIcon: false,
-        prepareConfig: { baseURL, model, budget, _ in
+        prepareConfig: { _, _, _, _ in
             let dir = NSString(string: "~/.mlx-serve/codex").expandingTildeInPath
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try? AgentConfigs.codexConfigTOML(baseURL: baseURL, model: model, budget: budget)
-                .write(toFile: (dir as NSString).appendingPathComponent("config.toml"),
-                       atomically: true, encoding: .utf8)
+            if let text = AgentConfigs.codexInstructionsText() {
+                try? text.write(toFile: (dir as NSString).appendingPathComponent("model-instructions.md"),
+                                atomically: true, encoding: .utf8)
+            }
         },
-        fallbackPaths: [
-            "/Applications/ChatGPT.app/Contents/Resources/codex",
-            "/Applications/Codex.app/Contents/Resources/codex",
-            "$HOME/Applications/ChatGPT.app/Contents/Resources/codex",
-            "$HOME/Applications/Codex.app/Contents/Resources/codex",
-        ],
-        scriptBody: { _, _, cdLine, _, _ in
-            """
-            export CODEX_HOME="$HOME/.mlx-serve/codex"
+        fallbackPaths: AgentConfigs.codexFallbackPaths,
+        resumeArgs: "resume --last",
+        scriptBody: { baseURL, model, cdLine, budget, _ in
+            let args = AgentConfigs.codexConfigArgs(baseURL: baseURL, model: model, budget: budget,
+                                                    keyed: !APIClient.localKey.isEmpty)
+            return """
             \(AgentConfigs.codexBinResolver)
             \(cdLine)
-            "$CODEX_BIN"
+            \(AgentConfigs.codexLaunchGate(args: args))
+            codex_launch "$@"
             """
         }
     )
@@ -330,21 +470,42 @@ extension LauncherCLI {
         iconSystemName: "terminal",
         useClaudeIcon: false,
         prepareConfig: { baseURL, model, budget, _ in
-            let dir = NSString(string: "~/.mlx-serve/hermes").expandingTildeInPath
-            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try? AgentConfigs.hermesConfigYAML(baseURL: baseURL, apiKey: "mlx-serve",
+            let dir = CLILauncher.privateConfigDir("~/.mlx-serve/hermes")
+            try? AgentConfigs.hermesConfigYAML(baseURL: baseURL, apiKey: APIClient.agentKey,
                                                model: model, budget: budget, entries: [])
                 .write(toFile: (dir as NSString).appendingPathComponent("config.yaml"),
                        atomically: true, encoding: .utf8)
-            try? AgentConfigs.hermesEnvFile(baseURL: baseURL)
+            try? AgentConfigs.hermesEnvFile(baseURL: baseURL, apiKey: APIClient.agentKey)
                 .write(toFile: (dir as NSString).appendingPathComponent(".env"),
                        atomically: true, encoding: .utf8)
         },
+        resumeArgs: "--continue",
         scriptBody: { _, _, cdLine, _, _ in
             """
             export HERMES_HOME="$HOME/.mlx-serve/hermes"
             \(cdLine)
-            hermes
+            hermes "$@"
+            """
+        }
+    )
+
+    /// ZCode (https://github.com/zai-org/ZCode) — env-selected data dir +
+    /// personal provider config file, both under ~/.mlx-serve/zcode.
+    static let zcode = LauncherCLI(
+        id: "zcode", displayName: "ZCode", binaryName: "zcode",
+        iconSystemName: "terminal", useClaudeIcon: false,
+        prepareConfig: { baseURL, model, budget, entries in
+            let dir = CLILauncher.privateConfigDir("~/.mlx-serve/zcode")
+            try? AgentConfigs.zcodeProviderJSON(baseURL: baseURL, model: model, budget: budget, entries: entries, apiKey: APIClient.agentKey)
+                .write(toFile: "\(dir)/provider_config.json", atomically: true, encoding: .utf8)
+        },
+        resumeArgs: "--continue",
+        scriptBody: { _, _, cdLine, _, _ in
+            """
+            \(AgentConfigs.zcodeExports)
+            if ! command -v zcode >/dev/null 2>&1; then echo "zcode is not installed: build or install ZCode (https://github.com/zai-org/ZCode)" >&2; exit 127; fi
+            \(cdLine)
+            zcode "$@"
             """
         }
     )
@@ -364,21 +525,81 @@ extension LauncherCLI {
                 .write(toFile: (dir as NSString).appendingPathComponent("model-metadata.json"),
                        atomically: true, encoding: .utf8)
         },
+        resumeArgs: "--restore-chat-history",
         scriptBody: { baseURL, model, cdLine, _, _ in
             """
             export OPENAI_API_BASE='\(baseURL)/v1'
-            export OPENAI_API_KEY=mlx-serve
+            export OPENAI_API_KEY=\(AgentConfigs.shellArg(APIClient.agentKey))
             \(cdLine)
-            aider --model openai/\(model) --weak-model openai/\(model) --model-metadata-file ~/.mlx-serve/aider/model-metadata.json
+            aider --model \(AgentConfigs.shellArg("openai/" + model)) --weak-model \(AgentConfigs.shellArg("openai/" + model)) --model-metadata-file ~/.mlx-serve/aider/model-metadata.json "$@"
+            """
+        }
+    )
+
+    /// fx (https://fx.sh) — its providers live only in `~/.fx/settings.json`,
+    /// so the launch sets our one key there (`AgentConfigs.fxSettingsJSON`)
+    /// and picks it by env, leaving the user's default provider alone.
+    static let fx = LauncherCLI(
+        id: "fx",
+        displayName: "fx",
+        binaryName: "fx",
+        iconSystemName: "terminal",
+        useClaudeIcon: false,
+        prepareConfig: { baseURL, model, budget, entries in
+            var list = entries
+            if !list.contains(where: { $0.id == model }) {
+                list.insert(AgentModelEntry(id: model, budget: budget, vision: false), at: 0)
+            }
+            let dir = NSString(string: "~/.fx").expandingTildeInPath
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let path = (dir as NSString).appendingPathComponent("settings.json")
+            let existing = (try? String(contentsOfFile: path, encoding: .utf8))
+                ?? (FileManager.default.fileExists(atPath: path) ? nil : "{}")
+            guard let existing,
+                  let json = AgentConfigs.fxSettingsJSON(existing: existing, baseURL: baseURL, entries: list)
+            else { return }
+            // Not atomic: an in-place write keeps the file's owner-only mode.
+            try? Data(json.utf8).write(to: URL(fileURLWithPath: path))
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        },
+        resumeArgs: "--continue",
+        scriptBody: { _, model, cdLine, _, _ in
+            """
+            export FX_PROVIDER=\(AgentConfigs.fxProvider)
+            export FX_MODEL=\(model)
+            \(cdLine)
+            fx "$@"
+            """
+        }
+    )
+
+    /// grok (xAI's Grok Build) — its whole tree rides GROK_HOME, so config.toml
+    /// lands in a dedicated dir and the user's real ~/.grok login stays theirs.
+    static let grok = LauncherCLI(
+        id: "grok",
+        displayName: "Grok",
+        binaryName: "grok",
+        iconSystemName: "terminal",
+        useClaudeIcon: false,
+        prepareConfig: { baseURL, model, budget, entries in
+            let dir = CLILauncher.privateConfigDir("~/.mlx-serve/grok")
+            try? AgentConfigs.grokConfigTOML(baseURL: baseURL, model: model, budget: budget, entries: entries, apiKey: APIClient.agentKey)
+                .write(toFile: (dir as NSString).appendingPathComponent("config.toml"),
+                       atomically: true, encoding: .utf8)
+        },
+        resumeArgs: "--continue",
+        scriptBody: { _, _, cdLine, _, _ in
+            """
+            export GROK_HOME="$HOME/.mlx-serve/grok"
+            \(cdLine)
+            grok "$@"
             """
         }
     )
 
     /// opencode (https://opencode.ai) — registers a custom OpenAI-compatible
     /// provider via the inline `OPENCODE_CONFIG_CONTENT` env var, which MERGES
-    /// over the user's global/project config (their settings and plugins keep
-    /// working) and needs no file writes at all. Same block as the MAS
-    /// instructions panel (CLISetupInstructionsTests pins the two together).
+    /// over the user's own config.
     static let opencode = LauncherCLI(
         id: "opencode",
         displayName: "OpenCode",
@@ -386,57 +607,10 @@ extension LauncherCLI {
         iconSystemName: "chevron.left.forwardslash.chevron.right",
         useClaudeIcon: false,
         prepareConfig: nil,
+        resumeArgs: "--continue",
         scriptBody: { baseURL, model, cdLine, budget, entries in
-            // Full chat-capable list — opencode's in-session /models picker
-            // shows exactly what this config declares. The served model is
-            // force-included (with ITS budget) so `--model mlx/<id>` always
-            // resolves, even on an empty registry snapshot.
-            var list = entries
-            if !list.contains(where: { $0.id == model }) {
-                list.insert(AgentModelEntry(id: model, budget: budget, vision: false), at: 0)
-            }
-            return """
-            export OPENCODE_CONFIG_CONTENT='\(AgentConfigs.opencodeJSON(baseURL: baseURL, defaultModel: model, entries: list))'
-            \(cdLine)
-            opencode --model mlx/\(model)
-            """
-        }
-    )
-
-    static let opencode2 = LauncherCLI(
-        id: "opencode2",
-        displayName: "OpenCode 2",
-        binaryName: "opencode2",
-        iconSystemName: "chevron.left.forwardslash.chevron.right",
-        useClaudeIcon: false,
-        prepareConfig: { baseURL, _, _, _ in
-            let pluginDest = NSString(string: "~/.mlx-serve/opencode2/opencode/plugins/mlx-serve").expandingTildeInPath
-            AgentConfigs.copyOpencode2Plugin(to: pluginDest)
-            let cliDir = NSString(string: "~/.mlx-serve/opencode2/opencode").expandingTildeInPath
-            try? FileManager.default.createDirectory(atPath: cliDir, withIntermediateDirectories: true)
-            let userCli: String
-            if let xdg = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
-                userCli = (xdg as NSString).appendingPathComponent("opencode/cli.json")
-            } else {
-                userCli = NSString(string: "~/.config/opencode/cli.json").expandingTildeInPath
-            }
-            let existing = (try? String(contentsOfFile: userCli, encoding: .utf8)) ?? "{}"
-            let json = AgentConfigs.opencode2CliJSON(existing: existing, baseURL: baseURL)
-            try? json.write(toFile: (cliDir as NSString).appendingPathComponent("cli.json"),
-                            atomically: true, encoding: .utf8)
-        },
-        scriptBody: { baseURL, model, cdLine, budget, entries in
-            var list = entries
-            if !list.contains(where: { $0.id == model }) {
-                list.insert(AgentModelEntry(id: model, budget: budget, vision: false), at: 0)
-            }
-            return """
-            export OPENCODE_CONFIG_CONTENT='\(AgentConfigs.opencodeJSON(baseURL: baseURL, defaultModel: model, entries: list, pinModel: true, compaction: true))'
-            export XDG_CONFIG_HOME="$HOME/.mlx-serve/opencode2"
-            \(cdLine)
-            if ! command -v opencode2 >/dev/null 2>&1; then echo "opencode2 is not installed: npm install -g @opencode/cli"; exit 127; fi
-            opencode2 --standalone
-            """
+            CLILauncher.opencodeBody(baseURL: baseURL, model: model, cdLine: cdLine,
+                                     budget: budget, entries: entries)
         }
     )
 
@@ -462,95 +636,87 @@ extension LauncherCLI {
 
 // MARK: - UI
 
-/// Launcher button for the menu bar: one `Menu` with the detected host CLIs
-/// (launched in Terminal.app against the local server) plus the sandboxed
-/// agents (pi/hermes INSIDE the guest VM — a terminal row of the chat window,
-/// via `openSandboxAgent`). The sandbox rows are always present, so the button no
-/// longer hides when no host CLI is installed — running an agent needs
-/// nothing on the host anymore.
+/// Installation guides stay accessible while the server is stopped.
 @MainActor
 struct CLILauncherButton: View {
-    let baseURL: String
-    let servedModelId: String
-    /// The running server's EFFECTIVE context (`/v1/models` meta.context_length).
-    /// pi and opencode budget their own `max_tokens` against the number we write
-    /// into their config, so passing nil here silently caps every agent session
-    /// at the conservative fallback. See `AgentBudget`.
-    let serverContextLength: Int?
-    /// Full registry snapshot (`ServerManager.allModels`) — the chat-capable
-    /// subset becomes each CLI's in-agent /model switch list.
-    let models: [ModelInfo]
-    let isEnabled: Bool
+    let serverRunning: Bool
     /// Start a sandbox terminal for an agent id (nil = plain shell) — every
     /// surface routes to `AppState.startTerminal(agentId:)`.
     let openSandboxAgent: (String?) -> Void
     /// Start a host CLI in a terminal row — `AppState.startTerminal(hostCLI:)`.
     let openHostCLI: (LauncherCLI) -> Void
 
-    @StateObject private var detector = CLILauncher()
+    @ObservedObject private var detector = CLILauncher.shared
     @State private var hovering = false
 
     var body: some View {
-        Group {
-            if !isEnabled || !detector.hasScanned {
-                // A disabled Menu with a plain button style draws no label, so
-                // the tile vanished with the server; show the gray face instead.
-                TrayTileFace(icon: "terminal", title: "Code", isEnabled: false)
-                    .help(isEnabled ? "Scanning for coding agents…" : "Start the server to launch a coding agent")
-            } else {
-                Menu {
-                    CLILauncherMenuItems(detector: detector, baseURL: baseURL,
-                                         servedModelId: servedModelId,
-                                         serverContextLength: serverContextLength,
-                                         models: models,
-                                         openSandboxAgent: openSandboxAgent,
-                                         openHostCLI: openHostCLI)
-                } label: {
-                    // The tray tile's own face (`TrayTileFace`), so the Code
-                    // menu matches its Chat / Tasks / Quit siblings and the
-                    // Media Generation row above them.
-                    TrayTileFace(icon: "terminal", title: "Code",
-                                 hovering: hovering, isEnabled: isEnabled)
-                }
-                // `.button` (not `.borderlessButton`, which throws the custom
-                // label away and draws a plain menu title) + a plain button so
-                // the tile face IS the control.
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .frame(maxWidth: .infinity)
-                .onHover { hovering = $0 }
-                .help("Launch a coding agent — on this Mac (\(detector.available.isEmpty ? "none detected" : detector.available.map(\.displayName).joined(separator: ", "))) or inside the sandbox (pi, hermes)")
-            }
+        Menu {
+            CLILauncherMenuItems(detector: detector, serverRunning: serverRunning,
+                                 openSandboxAgent: openSandboxAgent,
+                                 openHostCLI: openHostCLI)
+        } label: {
+            // The tray tile's own face (`TrayTileFace`), so the Code
+            // menu matches its Chat / Tasks / Quit siblings and the
+            // Media Generation row above them.
+            TrayTileFace(icon: "terminal", title: "Code",
+                         hovering: hovering, isEnabled: true)
         }
-        .task { await detector.refresh() }
+        // `.button` (not `.borderlessButton`, which throws the custom
+        // label away and draws a plain menu title) + a plain button so
+        // the tile face IS the control.
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .frame(maxWidth: .infinity)
+        .onHover { hovering = $0 }
+        .help("Launch a coding agent — on this Mac (\(detector.available.isEmpty ? "none detected" : detector.available.map(\.displayName).joined(separator: ", "))) or inside the sandbox (pi, hermes)")
+        .onAppear { Task { await detector.refresh() } }
     }
 }
 
-/// The launcher dropdown's BODY — the detected host CLIs plus the sandboxed
-/// agents. Shared by the tray's Code button and the chat empty state's Code
-/// Launcher chip: one list, so the two surfaces cannot drift (a CLI the tray
-/// gains that the chip never offers is the silent-hole class).
+/// Shared by Tools, the tray, the sidebar and the empty chat.
 @MainActor
 struct CLILauncherMenuItems: View {
     @ObservedObject var detector: CLILauncher
-    let baseURL: String
-    let servedModelId: String
-    let serverContextLength: Int?
-    let models: [ModelInfo]
+    let serverRunning: Bool
     let openSandboxAgent: (String?) -> Void
     let openHostCLI: (LauncherCLI) -> Void
 
+    private func showInstallGuide(_ cli: LauncherCLI, command: String) {
+        // Wait for the menu to close before starting the modal run loop.
+        DispatchQueue.main.async {
+            AppActivation.focus()
+            let alert = NSAlert()
+            alert.messageText = L10n.format("Install %@", cli.displayName)
+            alert.informativeText = L10n.text("Run this command in Terminal with npm installed, then return here to refresh the list.")
+                + "\n\n" + command
+            if cli == .codex {
+                alert.informativeText += "\n\n" + L10n.text("You can also install the ChatGPT desktop app, which includes Codex.")
+            }
+            alert.addButton(withTitle: L10n.text("Copy Command"))
+            alert.addButton(withTitle: L10n.text("Close"))
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(command, forType: .string)
+            }
+        }
+    }
+
     var body: some View {
-        if !detector.available.isEmpty {
-            Section("On this Mac") {
-                ForEach(detector.available) { cli in
-                    Button {
-                        openHostCLI(cli)
-                    } label: {
-                        Label(L10n.text(cli.displayName), systemImage: cli.iconSystemName ?? "terminal")
+        Section("On this Mac") {
+            ForEach(detector.rows) { row in
+                Button {
+                    switch row.action {
+                    case .install(let command): showInstallGuide(row.cli, command: command)
+                    case .launch: openHostCLI(row.cli)
+                    case .retry: Task { await detector.refresh() }
+                    case .checking: break
                     }
+                } label: {
+                    Label(row.title, systemImage: row.action == .launch ? (row.cli.iconSystemName ?? "terminal") : "arrow.down.circle")
+                        .font(.app(.body))
                 }
+                .disabled(!row.isEnabled(serverRunning: serverRunning))
             }
         }
         Section("In the sandbox") {
@@ -558,13 +724,14 @@ struct CLILauncherMenuItems: View {
                 Button {
                     openSandboxAgent(spec.id)
                 } label: {
-                    Label("\(spec.displayName) in Sandbox", systemImage: "shippingbox")
+                    Label("\(spec.displayName) in Sandbox", systemImage: "shippingbox").font(.app(.body))
                 }
+                .disabled(!serverRunning)
             }
             Button {
                 openSandboxAgent(nil)
             } label: {
-                Label("Shell in Sandbox", systemImage: "terminal")
+                Label("Shell in Sandbox", systemImage: "terminal").font(.app(.body))
             }
         }
     }

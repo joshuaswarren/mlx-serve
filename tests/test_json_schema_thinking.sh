@@ -1,12 +1,13 @@
 #!/bin/bash
-# Guard (issue #331): completed schema JSON must reach CONTENT on every mask-building
-# surface. Supported unlimited Qwen reasoning may defer the grammar; requests
-# with a finite response-side reasoning budget retain the thinking-off fallback.
-# Exhausting max_tokens during reasoning may leave content empty with length.
+# test_json_schema_thinking.sh — completed schema JSON reaches CONTENT on every mask-building surface. A finite
+# reasoning budget keeps thinking off; supported unlimited reasoning defers the grammar until `</think>`. A
+# reasoning-only stop at the completion cap keeps empty content, `length` and exact usage, Chat stream and not.
+# Checks schema shape and routing, never model prose. Greedy throughout.
 #
-# Greedy throughout. Usage: ./tests/test_json_schema_thinking.sh [model_dir] [port]
+#   ./tests/test_json_schema_thinking.sh [model_dir] [port]
 
 set -u
+source "$(dirname "$0")/lib/server.sh"
 
 MODEL=${1:-~/.mlx-serve/models/mlx-community/Qwen3.5-0.8B-MLX-4bit}
 PORT=${2:-8137}
@@ -30,11 +31,7 @@ SERVER_PID=$!
 cleanup() { kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; }
 trap cleanup EXIT
 
-for i in $(seq 1 120); do
-    curl -sf "$BASE/health" >/dev/null 2>&1 && break
-    if [ "$i" -eq 120 ]; then echo "FAIL: server did not start within 120s"; exit 1; fi
-    sleep 1
-done
+srv_wait_health "$BASE" 120 1 || { echo "FAIL: server did not start within 120s"; exit 1; }
 
 run_test() {
     TOTAL=$((TOTAL + 1))
@@ -141,6 +138,15 @@ for STREAMING in false true; do
     fi
 done
 
+echo
+if python3 tests/test_json_schema_protocol_routing.py "$BASE"; then
+    run_test "marker data survives all HTTP surfaces with thinking on and off" PASS ""
+else
+    run_test "marker data survives all HTTP surfaces with thinking on and off" FAIL "routing regression"
+fi
+
+# Read last: whether the 64-token requests reach the boundary is the checkpoint's choice;
+# the routing requests above always do.
 grep -q '\[grammar\] finite reasoning budget; rerendered with thinking off' "$LOG" \
     && run_test "finite budgets retain thinking-off fallback" PASS "" \
     || run_test "finite budgets retain thinking-off fallback" FAIL "missing fallback log"
@@ -150,13 +156,6 @@ grep -q '\[grammar\] deferring JSON schema' "$LOG" \
 grep -Eq '\[grammar\] reasoning boundary (reached|forced)' "$LOG" \
     && run_test "deferred grammar activates at a boundary" PASS "" \
     || run_test "deferred grammar activates at a boundary" FAIL "missing activation log"
-
-echo
-if python3 tests/test_json_schema_protocol_routing.py "$BASE"; then
-    run_test "marker data survives all HTTP surfaces with thinking on and off" PASS ""
-else
-    run_test "marker data survives all HTTP surfaces with thinking on and off" FAIL "routing regression"
-fi
 
 echo "=== $PASS/$TOTAL passed ==="
 [ "$FAIL" -eq 0 ] || exit 1

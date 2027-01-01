@@ -12,24 +12,20 @@ import Foundation
 /// two different kinds of row: a local checkpoint (its path) and a model shared
 /// by another Mac (its `id@peer`, prefixed so it can never collide with a path).
 enum ChatModelSelection {
+    static let glpPrefix = "glp:"
 
     enum Action: Equatable {
         case selectLan(String)
         case selectLocal(String)
-        /// Apple's on-device model — no path, no peer, no server.
-        case selectApple
+        case selectGLP(String)
     }
 
     private static let lanPrefix = "lan:"
-    /// Prefixed like the LAN rows so a local folder named "apple" still loads
-    /// locally.
-    static let appleTag = "apple:foundation"
 
     /// The tag the picker should show as selected. A LAN model wins: the local
     /// `selectedModelPath` is still set underneath while chatting over the
     /// network, and ticking it would point at a model that isn't answering.
-    static func tag(localPath: String, lanChatModelId: String?, apple: Bool = false) -> String {
-        if apple { return appleTag }
+    static func tag(localPath: String, lanChatModelId: String?) -> String {
         if let lanChatModelId { return lanPrefix + lanChatModelId }
         return localPath
     }
@@ -37,9 +33,14 @@ enum ChatModelSelection {
     /// Decode a picked tag. Only the PREFIX marks a network row, so a local
     /// folder whose path happens to contain "lan:" still loads locally.
     static func action(for tag: String) -> Action {
-        if tag == appleTag { return .selectApple }
+        if tag.hasPrefix(glpPrefix) { return .selectGLP(String(tag.dropFirst(glpPrefix.count))) }
         guard tag.hasPrefix(lanPrefix) else { return .selectLocal(tag) }
         return .selectLan(String(tag.dropFirst(lanPrefix.count)))
+    }
+
+    /// Whether a local load is shown: always in the tray, beside the composer only while the chat is local.
+    static func showsLocalLoadProgress(lanChatModelId: String?, chatTargetOnly: Bool) -> Bool {
+        !chatTargetOnly || lanChatModelId == nil
     }
 
     /// Shown when this Mac has nothing picked and nothing is answering.
@@ -55,9 +56,9 @@ enum ChatModelSelection {
     /// register-by-path entry by its DIRECTORY BASENAME — so the server calls it
     /// `9f0ea3c1d2` and the pill rendered a hex string while the tray, which
     /// reads our own scan, showed the repo id. Where the resident model IS the
-    /// one we picked, our label for it wins; where it isn't, the server's id
-    /// stays, because borrowing the picked model's label would name the wrong
-    /// model.
+    /// one we picked, our label for it wins. Where another model is resident,
+    /// the pill names the PICK, because that is what the next message goes to,
+    /// and says it is not loaded yet (`isResident: false`).
     ///
     /// **A hot switch keeps answering on the OLD model** until the new one is
     /// resident (the process never restarts, so `status` stays `.running` and
@@ -66,14 +67,10 @@ enum ChatModelSelection {
     /// pick, beside a green dot — while the menu's checkmark has already moved.
     /// An in-flight load therefore names its OWN model and reports loading.
     static func pillState(lanChatModelId: String?,
-                          apple: Bool = false,
                           residentName: String?,
                           loadingPath: String?,
                           selectedPath: String,
                           models: [LocalModel]) -> ChatModelPillState {
-        // The on-device model loads nothing and needs no server, so it wins
-        // the pill outright — same reason a LAN pick does.
-        if apple { return ChatModelPillState(name: AppleFoundationChat.displayName, isLoading: false) }
         // A LAN model is answering from another Mac and loads nothing here, so
         // it is never in flight — see `tag`, same reason it wins there.
         if let lanChatModelId, !lanChatModelId.isEmpty {
@@ -91,10 +88,20 @@ enum ChatModelSelection {
         }
         if let name = resident(residentName) {
             let picked = models.first { $0.path == selectedPath }
-            return ChatModelPillState(name: isTheSameModel(picked, asResident: name) ? picked!.displayLabel : name,
-                                      isLoading: false)
+            if isTheSameModel(picked, asResident: name) {
+                return ChatModelPillState(name: picked!.displayLabel, isLoading: false)
+            }
+            // Another model is resident, but the request names the PICK
+            // (`ServerManager.chatRequestModelId`) and the server loads it on
+            // the next message. Name the pick and say it is not loaded, never
+            // the resident model under a green dot. Nothing picked: the
+            // resident model is what answers.
+            guard !selectedPath.isEmpty else { return ChatModelPillState(name: name, isLoading: false) }
+            return ChatModelPillState(name: label(forPath: selectedPath) ?? (selectedPath as NSString).lastPathComponent,
+                                      isLoading: false, isResident: false)
         }
-        return ChatModelPillState(name: label(forPath: selectedPath) ?? noModelPlaceholder, isLoading: false)
+        return ChatModelPillState(name: label(forPath: selectedPath) ?? noModelPlaceholder,
+                                  isLoading: false, isResident: false)
     }
 
     private static func resident(_ name: String?) -> String? {
@@ -104,11 +111,13 @@ enum ChatModelSelection {
 
     /// Whether the server's id for the resident model names the model we
     /// picked. Registry ids are either the discovered `org/name` or, for a
-    /// register-by-path load, the directory basename — which for a Hugging Face
-    /// snapshot is the commit hash. Anything else is a different model.
+    /// register-by-path load, the basename — the commit hash for a Hugging Face
+    /// snapshot, the file stem for a `.gguf`. Anything else is a different model.
     private static func isTheSameModel(_ picked: LocalModel?, asResident name: String) -> Bool {
         guard let picked else { return false }
-        return picked.name == name || (picked.path as NSString).lastPathComponent == name
+        let base = (picked.path as NSString).lastPathComponent
+        return picked.name == name || base == name
+            || (base.lowercased().hasSuffix(".gguf") && (base as NSString).deletingPathExtension == name)
     }
 }
 
@@ -117,6 +126,9 @@ enum ChatModelSelection {
 struct ChatModelPillState: Equatable {
     let name: String
     let isLoading: Bool
+    /// False when the named model is not in memory yet, so the next message
+    /// loads it first. LAN, provider and on-device picks load nothing here.
+    var isResident: Bool = true
 }
 
 /// The "Start" button that appears beside the chat model picker while the
@@ -165,4 +177,22 @@ enum ChatServerStartControl: Equatable {
     var isRed: Bool { self == .start }
 
     var isEnabled: Bool { self == .start }
+}
+
+struct GLPVariant: Equatable {
+    let path: String
+    let id: String
+    var tag: String { ChatModelSelection.glpPrefix + path }
+
+    // The GLP vector can become invalid during loading. Never credit the base model's score to the variant.
+    func benchmarkID(resident: ModelInfo) -> String? {
+        resident.glpID == id ? id : nil
+    }
+}
+
+extension LocalModel {
+    func glpVariant(in models: [ModelInfo]) -> GLPVariant? {
+        guard let id = ModelSettingsApply.row(for: path, name: name, in: models)?.glpID else { return nil }
+        return GLPVariant(path: path, id: id)
+    }
 }

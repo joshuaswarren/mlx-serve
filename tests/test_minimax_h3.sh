@@ -1,32 +1,34 @@
 #!/usr/bin/env bash
-# MiniMax-H3 (Hailuo 3.0) text-to-audio-video endpoint test.
+# test_minimax_h3.sh — MiniMax-H3 audio-video end to end on the converted pack: `video` capability, the staged
+# preflight's NUMBER in the 30-50 GB band (max(TE,DiT)+VAEs, never the sum), named 400s (LoRA, a non-/32 canvas, chat
+# against a video model), a small generation returning rgb8 + pcm_s16le of the right lengths with audio/video in sync,
+# SSE progress -> complete with 40 frames snapping UP to 56 on the 17k+5 ladder, fl2va adherence at 256px with
+# "fast": false, and the fast recipe by engagement (`fast:false` logs no reuse; the default logs `step-cache reused` and
+# `attn-broadcast reused`). The pack's own config.json `tasks` decides which half runs: ref2va pins its eight named 400s
+# and one image + soundtracked clip + audio generation whose resolver order and cond-row budgets are counted in the log.
+# Residency is pinned OFF (staged-plan properties).
 #
-# Boots a server over the converted pack and pins the whole H3 request surface:
-# video capability advertised, a small generation returns rgb8 frames + a
-# pcm_s16le stereo track of the RIGHT lengths (frame count snapped to the
-# model's 17k+5 ladder), the named-400 surface (LoRA is the one field the
-# backend cannot honor in any form; a non-/32 canvas; chat against a video
-# model), SSE progress -> complete, and the staged-residency media preflight
-# engagement line (max(TE,DiT)+VAEs, never the 64.5 GB sum).
+#   H3_MODEL=<dir> ./tests/test_minimax_h3.sh [port]   # default ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit; SKIP without
 #
-# Usage: [H3_MODEL=<dir>] ./tests/test_minimax_h3.sh [port]
+# Hermetic twins: the layout/schedule/vision/VAE fixture tests (minimax_h3*.zig), h3PeakBytes; live parity:
+# MINIMAX_H3_DIR, MINIMAX_H3_VAE_ENC_FIXTURE, _AUDIO_ENC_FIXTURE (max-abs, not cosine), _VIT_FIXTURE (+ rms_ratio).
+source "$(dirname "$0")/_lib_models.sh"
+
 set -uo pipefail
+source "$(dirname "$0")/lib/server.sh"
 PORT="${1:-11361}"
-MODEL="${H3_MODEL:-$HOME/.mlx-serve/models/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit}"
+MODEL="${H3_MODEL:-$(find_model ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit || echo "$HOME/.mlx-serve/models/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit")}"
 [ -f "$MODEL/transformer.safetensors" ] || { echo "SKIP: no MiniMax-H3 pack at $MODEL (set H3_MODEL)"; exit 0; }
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/zig-out/bin/mlx-serve"
+BIN="${MLX_SERVE_BIN:-$ROOT/zig-out/bin/mlx-serve}"
 [ -x "$BIN" ] || { echo "FAIL: build first (zig build -Doptimize=ReleaseFast)"; exit 1; }
 
 LOG=/tmp/test_minimax_h3_server.log
-"$BIN" --model "$MODEL" --serve --port "$PORT" >"$LOG" 2>&1 &
+# This script pins the STAGED plan (disjoint stages, AdaLN shed); residency has its own script.
+MLX_SERVE_H3_RESIDENT=0 "$BIN" --model "$MODEL" --serve --port "$PORT" >"$LOG" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
-for i in $(seq 1 90); do
-  curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
-  kill -0 $SRV 2>/dev/null || { echo "FAIL: server did not start"; tail -8 "$LOG"; exit 1; }
-  sleep 1
-done
+srv_wait_health "http://127.0.0.1:$PORT" 90 1 "$SRV" || kill -0 "$SRV" 2>/dev/null || { echo "FAIL: server did not start"; tail -8 "$LOG"; exit 1; }
 rc=0
 
 # Which PARTITION this pack is. The two ship identical files and geometry —
@@ -448,6 +450,72 @@ vis, aud = int(m.group(1)), int(m.group(2))
 assert vis == 12, f"expected 12 visual cond rows (1+2 latent frames x 4), got {vis}"
 assert aud > 0 and aud % 4 == 0, f"audio cond rows {aud} are not two equal-length stereo blocks"
 print(f"PASS: ref2va engagement — image#1/video#1/audio#2 in order, {vis} visual + {aud} audio cond rows")
+PY
+  [ $? -eq 0 ] || rc=1
+
+  # Chained windows on REF2VA: reserves 1 video/total slot for the continuation,
+  # keeps user refs on every window, appends window w's tail as window w+1's
+  # continuation condition, and delivers 9 frames + cross-faded 32 kHz audio.
+  python3 - "$IMGB" "$AUDB" /tmp/h3_ref <<'PY'
+import base64, json, sys
+img, aud, base = sys.argv[1], sys.argv[2], sys.argv[3]
+frames = [base64.b64encode(open(f"{base}_v{i}.png", "rb").read()).decode() for i in range(5)]
+json.dump({"prompt": "x", "num_frames": 5, "width": 64, "height": 64, "steps": 1,
+           "chain_windows": 2, "ref_videos": [{"frames": frames}] * 3}, open("/tmp/h3_ref_400_chain_vid.json", "w"))
+json.dump({"prompt": "x", "num_frames": 5, "width": 64, "height": 64, "steps": 1,
+           "chain_windows": 2, "ref_images": [img] * 9, "ref_videos": [{"frames": frames}] * 2,
+           "ref_audios": [aud]}, open("/tmp/h3_ref_400_chain_tot.json", "w"))
+json.dump({
+    "prompt": "<Picture 1> the cat, <Video 1> the motion, <Audio 2> the mood",
+    "num_frames": 5, "width": 64, "height": 64, "steps": 2, "seed": 11,
+    "chain_windows": 2,
+    "ref_images": [img],
+    "ref_videos": [{"frames": frames, "audio": aud}],
+    "ref_audios": [aud],
+    "stream": True,
+}, open("/tmp/h3_ref_chain.json", "w"))
+PY
+  for case in chain_vid:"at most 2" chain_tot:"at most 11"; do
+    name="${case%%:*}"; want="${case#*:}"; want="${want%\"}"; want="${want#\"}"
+    code=$(curl -s --max-time 120 -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+      --data @/tmp/h3_ref_400_"$name".json -o /tmp/h3_ref_400_"$name"_resp.json -w "%{http_code}")
+    if [ "$code" = "400" ] && grep -qF "$want" /tmp/h3_ref_400_"$name"_resp.json; then
+      echo "PASS: ref2va $name -> named 400"
+    else
+      echo "FAIL: ref2va $name returned $code ($(head -c 160 /tmp/h3_ref_400_"$name"_resp.json))"; rc=1
+    fi
+  done
+
+  REF_BEFORE_LINES=$(wc -l < "$LOG")
+  RCSSE=/tmp/test_minimax_h3_ref_chain_sse.txt
+  curl -sN --max-time 1200 -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+    --data @/tmp/h3_ref_chain.json >"$RCSSE"
+  python3 - "$RCSSE" "$LOG" "$REF_BEFORE_LINES" <<'PY'
+import base64, json, re, sys
+complete = None
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if not line.startswith("data: "): continue
+    ev = json.loads(line[6:])
+    if ev["type"] == "complete": complete = ev
+assert complete is not None, "no complete event on ref2va chain run"
+F, H, W = complete["frames"], complete["height"], complete["width"]
+assert (F, H, W) == (9, 64, 64), (F, H, W)
+raw = base64.b64decode(complete["data"])
+assert len(raw) == F * H * W * 3, f"rgb len {len(raw)} != {F*H*W*3}"
+assert max(raw) - min(raw) > 20, "ref2va chain frames look uniform"
+aud = base64.b64decode(complete.get("audio_data", ""))
+assert len(aud) == 45868, f"expected cross-faded stereo PCM16 (45868 B), got {len(aud)}"
+
+tail = open(sys.argv[2]).read().splitlines()[int(sys.argv[3]):]
+enc = [l for l in tail if "reference(s) encoded" in l]
+assert len(enc) == 2, f"expected 2 window reference encode lines, got {len(enc)}"
+w1 = tuple(map(int, re.search(r"(\d+) reference\(s\) encoded -> (\d+) visual / (\d+) audio", enc[0]).groups()))
+w2 = tuple(map(int, re.search(r"(\d+) reference\(s\) encoded -> (\d+) visual / (\d+) audio", enc[1]).groups()))
+assert w1 == (3, 12, 80), w1
+assert w2 == (4, 20, 96), w2
+assert any("chain joined: 2 windows -> 9 frames, audio cross-faded" in l for l in tail)
+print(f"PASS: ref2va chain -> 9f {W}x{H}, cross-faded audio {len(aud)}B, w1={w1} w2={w2}")
 PY
   [ $? -eq 0 ] || rc=1
 fi

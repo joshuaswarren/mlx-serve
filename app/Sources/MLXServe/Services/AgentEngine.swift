@@ -24,9 +24,17 @@ enum AgentEngine {
     }
 
     /// Estimate token cost for a message including role/format overhead.
-    static func tokenCostForMessage(_ msg: ChatMessage) -> Int {
+    /// Rough soft-token cost of one image sent in history (a screenshot's grid).
+    static let imageTokenEstimate = 1024
+
+    private static func carriesMedia(_ msg: ChatMessage) -> Bool {
+        !(msg.images ?? []).isEmpty || !(msg.videos ?? []).isEmpty || !(msg.audio ?? []).isEmpty
+    }
+
+    static func tokenCostForMessage(_ msg: ChatMessage, withImages: Bool = false) -> Int {
         var cost = 4  // role + formatting envelope
         cost += roughTokenCount(msg.content)
+        if withImages, msg.role == .user { cost += (msg.images?.count ?? 0) * imageTokenEstimate }
         // Round-tripped reasoning is part of what gets sent — a long thinking
         // trace not billed here silently blows the budget it was never
         // counted against.
@@ -45,17 +53,25 @@ enum AgentEngine {
     /// The server's advertised context wins: it already reflects `--ctx-size`
     /// and the model's own `model-settings.json` override. The slider answers
     /// only before a server has reported one.
-    /// - Parameter apple: chat is answered by the on-device model, whose
-    ///   window is fixed and much smaller than anything served here.
-    static func effectiveContextLength(appContextSize: Int, modelContextLength: Int?,
-                                       apple: Bool = false) -> Int {
-        if apple { return AppleFoundationChat.contextTokens }
+    static func effectiveContextLength(appContextSize: Int, modelContextLength: Int?) -> Int {
         if let modelCtx = modelContextLength, modelCtx > 0 { return modelCtx }
         if appContextSize > 0 { return appContextSize }
         return 32768  // safe default
     }
 
     // MARK: - History Building
+
+    /// The request's messages: the system prompt, then the history AS IT IS. A history that ends on a tool result
+    /// is sent that way (the server's template opens the assistant turn after it): a message put there in the user
+    /// role reads to the model as the user speaking. Shared with `TestServer`.
+    static func requestMessages(systemPrompt: String, history: [[String: Any]]) -> [[String: Any]] {
+        [["role": "system", "content": systemPrompt]] + history
+    }
+
+    /// Ends a tool result the history cut short, so the model knows it reads part of it and can ask again.
+    static func toolResultCutMarker(dropped: Int) -> String {
+        "\n[\(dropped) more characters of this earlier result were cut; call the tool again to read them]"
+    }
 
     /// Build API-ready message history from chat messages with budget-aware truncation.
     ///
@@ -68,14 +84,20 @@ enum AgentEngine {
     ///   - messages: All chat messages in the session.
     ///   - contextLength: Effective context window size.
     ///   - maxTokens: Max generation tokens (capped to 40% of context for budget math).
-    ///   - buildMultimodalContent: Optional closure to build image content blocks for the
-    ///     last user message. Pass nil to skip image handling (e.g. in TestServer).
+    ///   - buildMultimodalContent: Optional closure to build the content blocks of a user
+    ///     message carrying media. Pass nil to skip media handling (e.g. in TestServer).
+    ///   - historyImages: send every user message's media (the server renders each
+    ///     where it was sent), not only the last one's. Off for Gemma's raw-pixel
+    ///     format, ~9 MB an image against the server's body cap.
     static func buildAgentHistory(
         messages allMessages: [ChatMessage],
         contextLength: Int,
         maxTokens: Int,
-        buildMultimodalContent: ((String, [ChatImage]) -> Any)? = nil
+        buildMultimodalContent: ((String, ChatMessage) -> Any)? = nil,
+        historyImages: Bool = false
     ) -> [[String: Any]] {
+
+        let allMessages = ContextCompaction.activeMessages(allMessages)
 
         // --- Budget calculation ---
 
@@ -104,9 +126,10 @@ enum AgentEngine {
             allMessages[$0].role == .user && allMessages[$0].toolCallId == nil
         }
 
+        let sendsImages = buildMultimodalContent != nil && historyImages
         var userPinCost = 0
         for idx in allUserIndices {
-            userPinCost += roughTokenCount(allMessages[idx].content) + 4
+            userPinCost += tokenCostForMessage(allMessages[idx], withImages: sendsImages)
         }
 
         // Safety cap: if user messages exceed 30% of budget, pin only first + last
@@ -115,7 +138,7 @@ enum AgentEngine {
         if userPinCost > userBudgetCap && allUserIndices.count > 2 {
             pinnedUserIndices = [allUserIndices.first!, allUserIndices.last!]
             userPinCost = pinnedUserIndices.reduce(0) {
-                $0 + roughTokenCount(allMessages[$1].content) + 4
+                $0 + tokenCostForMessage(allMessages[$1], withImages: sendsImages)
             }
         } else {
             pinnedUserIndices = allUserIndices
@@ -143,9 +166,9 @@ enum AgentEngine {
             if msg.role == .system && msg.toolCallId == nil { continue }
             if msg.isAgentSummary { continue }
             if msg.failedRetry { continue }
-            if msg.role == .assistant && msg.content.contains("couldn't generate a response") { continue }
+            if msg.isLegacyFailure { continue }
 
-            let cost = tokenCostForMessage(msg)
+            let cost = tokenCostForMessage(msg, withImages: sendsImages)
             if cost > remainingBudget { break }
             remainingBudget -= cost
             includeStartIdx = i
@@ -166,15 +189,24 @@ enum AgentEngine {
         let window = Array(allMessages[includeStartIdx..<allMessages.count])
         let totalToolResults = window.filter { $0.toolCallId != nil }.count
         var toolResultsSeen = 0
+        // Results after the model's last reply are ones it has not seen yet: they go in
+        // full, or it re-reads the file it just asked for in ever smaller pieces (#605).
+        let lastReplyIdx = window.lastIndex {
+            $0.role == .assistant && !$0.isAgentSummary && (!$0.content.isEmpty || !($0.toolCalls ?? []).isEmpty)
+        }
 
         // --- Assemble history ---
 
         var history: [[String: Any]] = []
 
         // Emit pinned user messages that fell outside the window (in original order).
-        // Strip images — server only processes the last user message's images.
         for idx in pinnedUserOutside {
-            history.append(["role": "user", "content": allMessages[idx].content])
+            let m = allMessages[idx]
+            if sendsImages, let multimodal = buildMultimodalContent, carriesMedia(m) {
+                history.append(["role": "user", "content": multimodal(m.content, m)])
+            } else {
+                history.append(["role": "user", "content": m.content])
+            }
         }
 
         // Emit pinned first assistant response (the plan) if it fell outside.
@@ -186,46 +218,40 @@ enum AgentEngine {
             if content.count > 500 {
                 content = String(content.prefix(500)) + "..."
             }
-            var dict: [String: Any] = ["role": "assistant"]
-            if !content.isEmpty { dict["content"] = content }
-            if let tcs = msg.toolCalls, !tcs.isEmpty {
-                dict["tool_calls"] = tcs.map { tc -> [String: Any] in
-                    [
-                        "id": tc.id,
-                        "type": "function",
-                        "function": [
-                            "name": tc.name,
-                            "arguments": tc.arguments
-                        ] as [String: Any]
-                    ]
-                }
-            }
-            history.append(dict)
+            // Text only: its tool results fell outside the window, and a strict API 400s on unanswered calls.
+            history.append(["role": "assistant", "content": content])
         }
 
-        // Only the last user message gets image content blocks.
+        // Without history images only the last user message carries its images.
         let lastUserMsgId: UUID? = buildMultimodalContent != nil
             ? window.last(where: { $0.role == .user && $0.toolCallId == nil })?.id
             : nil
 
         // Emit messages from the backward-walk window.
-        for msg in window {
+        var openCalls = Set<String>()
+        for (i, msg) in window.enumerated() {
             if msg.failedRetry { continue }
-            // Tool responses — progressive truncation
+            // Tool responses — progressive truncation once the model has answered them
             if let callId = msg.toolCallId {
+                // A result whose call fell outside the window is an orphan a strict API refuses.
+                guard openCalls.remove(callId) != nil else { continue }
                 let isRecent = toolResultsSeen >= totalToolResults - 2
-                let limit = isRecent ? recentLimit : olderLimit
+                let unanswered = lastReplyIdx.map { i > $0 } ?? true
+                let limit = unanswered ? msg.content.count : (isRecent ? recentLimit : olderLimit)
                 toolResultsSeen += 1
+                // Cut only where the cut saves more than its marker adds, so a cut result is always shorter.
+                let dropped = msg.content.count - limit
+                let marker = Self.toolResultCutMarker(dropped: max(dropped, 0))
                 history.append([
                     "role": "tool",
                     "tool_call_id": callId,
-                    "content": String(msg.content.prefix(limit)),
+                    "content": dropped > marker.count ? String(msg.content.prefix(limit)) + marker : msg.content,
                 ])
                 continue
             }
             if msg.role == .system { continue }
             if msg.isAgentSummary { continue }
-            if msg.role == .assistant && msg.content.contains("couldn't generate a response") { continue }
+            if msg.isLegacyFailure { continue }
 
             // Assistant messages with tool_calls
             if msg.role == .assistant, let tcs = msg.toolCalls, !tcs.isEmpty {
@@ -241,6 +267,15 @@ enum AgentEngine {
                 if let rc = msg.reasoningContent, !rc.isEmpty {
                     dict["reasoning_content"] = rc
                 }
+                let following = window.dropFirst(i + 1).filter {
+                    !$0.isAgentSummary && !$0.failedRetry
+                        && ($0.toolCallId != nil || !$0.content.isEmpty || !($0.toolCalls ?? []).isEmpty)
+                }
+                let resultIDs = Set(following.prefix { $0.toolCallId != nil }.compactMap(\.toolCallId))
+                guard tcs.allSatisfy({ resultIDs.contains($0.id) }) else {
+                    if !content.isEmpty { history.append(dict) }
+                    continue
+                }
                 dict["tool_calls"] = tcs.map { tc -> [String: Any] in
                     [
                         "id": tc.id,
@@ -251,6 +286,7 @@ enum AgentEngine {
                         ] as [String: Any]
                     ]
                 }
+                openCalls.formUnion(tcs.map(\.id))
                 history.append(dict)
                 continue
             }
@@ -266,13 +302,14 @@ enum AgentEngine {
             if msg.role == .assistant && content.count > 500 {
                 content = String(content.prefix(500)) + "..."
             }
-            if content.isEmpty { continue }
+            // A media-only turn (a clip, a recording, a picture) has no text and still counts.
+            let multimodalHere = buildMultimodalContent != nil && msg.role == .user
+                && (sendsImages || msg.id == lastUserMsgId) && carriesMedia(msg)
+            if content.isEmpty && !multimodalHere { continue }
 
             var dict: [String: Any] = ["role": msg.role.rawValue]
-            if let multimodal = buildMultimodalContent,
-               msg.id == lastUserMsgId,
-               let imgs = msg.images, !imgs.isEmpty {
-                dict["content"] = multimodal(content, imgs)
+            if multimodalHere, let multimodal = buildMultimodalContent {
+                dict["content"] = multimodal(content, msg)
             } else {
                 dict["content"] = content
             }

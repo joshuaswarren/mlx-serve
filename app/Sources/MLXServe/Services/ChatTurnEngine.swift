@@ -47,6 +47,8 @@ struct TurnLedger {
     struct Turn {
         let token: UUID
         var liveTokens: Int = 0
+        /// The user switched Tools off while this turn ran.
+        var toolsRevoked = false
     }
 
     private(set) var turns: [UUID: Turn] = [:]
@@ -81,6 +83,14 @@ struct TurnLedger {
 
     func liveTokens(session: UUID) -> Int {
         turns[session]?.liveTokens ?? 0
+    }
+
+    mutating func revokeTools(session: UUID) {
+        turns[session]?.toolsRevoked = true
+    }
+
+    func toolsRevoked(session: UUID) -> Bool {
+        turns[session]?.toolsRevoked ?? false
     }
 
     /// Turns whose session no longer exists (the ghost-turn class): deleting
@@ -125,7 +135,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     /// Live count of tokens each in-flight reply has produced — for the chat
     /// composer's live "gen:" readout and growing context bar. Counted by tallying
     /// streamed `.content`/`.reasoning` deltas (one per token for this server) and
-    /// PUBLISHED only at the StreamCoalescer's ~20 Hz flush cadence, never per
+    /// PUBLISHED only at the StreamCoalescer's ~10 Hz flush cadence, never per
     /// token — per-token @Published churn is exactly what StreamCoalescer exists to
     /// avoid. Reset at the start of each streamed round; reconciled to the
     /// authoritative `usage.completion_tokens` when the stream reports usage.
@@ -133,6 +143,64 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
     func liveCompletionTokens(for sessionId: UUID) -> Int {
         liveTokensBySession[sessionId] ?? 0
+    }
+
+    /// Per-session notes typed while a turn runs; read after each tool round
+    /// and at turn end, where a note ends the turn and starts the next
+    /// (`resumeWithSteeringNote`).
+    @Published private(set) var steering = SteeringNotes()
+
+    /// Turn phase per session plus the finished-unseen marks the sidebar dots
+    /// read. Written only on a phase change, never per token.
+    @Published private(set) var activity = SidebarActivity()
+
+    /// Ledger-gated: a stopped turn's task still reaches its next round (the
+    /// cancellation check sits inside the stream loop), and must not revive
+    /// the mark `stop` cleared.
+    private func setPhase(_ phase: TurnPhase, for sessionId: UUID) {
+        guard ledger.activeSessionIds.contains(sessionId),
+              activity.phase(for: sessionId) != phase else { return }
+        activity.setPhase(phase, for: sessionId)
+    }
+
+    /// A turn exit. `seen` = the chat is the one on screen, so no mark.
+    private func endActivity(for sessionId: UUID, outcome: SidebarActivity.Outcome = .finished) {
+        activity.end(for: sessionId, seen: appState.activeChatId == sessionId, outcome: outcome)
+    }
+
+    /// The sidebar calls this for a finished mark it has just drawn on a
+    /// selected row, so the mark clears the moment the chat is opened.
+    func markActivitySeen(_ sessionId: UUID) {
+        guard activity.unseen.contains(sessionId) else { return }
+        activity.markSeen(sessionId)
+    }
+
+    func setSteeringNote(_ text: String, for sessionId: UUID) {
+        steering.append(text, for: sessionId)
+    }
+
+    func pauseSteeringNote(for sessionId: UUID) {
+        steering.pause(for: sessionId)
+    }
+
+    func restoreSteeringNote(for sessionId: UUID, into draft: String,
+                             hasMarkedText: Bool) -> String? {
+        steering.restore(for: sessionId, into: draft, hasMarkedText: hasMarkedText)
+    }
+
+    /// Only the turn that still owns the slot hands its note on; a stopped or
+    /// superseded one, or a chat that can no longer run, leaves it for the
+    /// composer.
+    private func resumeWithSteeringNote(sessionId: UUID, token: UUID, config: TurnConfig,
+                                        approval: @escaping (APIClient.ToolCall) async -> Bool) {
+        // Read before `endTurn` drops the turn that carries it.
+        let revoked = ledger.toolsRevoked(session: sessionId)
+        guard endTurn(sessionId: sessionId, token: token),
+              session(sessionId) != nil,
+              server.status == .running,
+              let note = steering.take(for: sessionId) else { return }
+        runTurn(sessionId: sessionId, userText: note, images: nil, videos: nil, audio: nil,
+                config: config.revokingTools(revoked), approval: approval)
     }
 
     /// The turn table: token-identified turn per session (see `TurnLedger`)
@@ -194,8 +262,10 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     /// defense in depth for any future removal path.
     func stopIfOrphaned() {
         let existing = Set(appState.chatSessions.map(\.id))
+        steering.retain(only: existing)
         for sid in ledger.orphaned(existingSessions: existing) {
             stop(sessionId: sid)
+            activity.markSeen(sid)
         }
     }
 
@@ -252,6 +322,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         var reasoningEffort: ReasoningEffort = .low
         /// The agent's own voice for this turn; nil = follow Settings.
         var voice: AgentVoice? = nil
+        /// A surface's own model pin (a scheduled task); nil = the picker's selection.
+        var modelPath: String? = nil
         /// The spoken name this turn answers to (the agent's phrase when it has
         /// one). nil = the app's own phrase.
         var wakePhrase: String? = nil
@@ -293,26 +365,53 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             thinking ? reasoningEffort.rawValue : nil
         }
 
-        /// The per-request defaults for this turn: the user's saved sampling
-        /// with the agent's overrides laid on top. An override REPLACES the
-        /// saved value — including with the canonical "off" (top_k 0, repeat
-        /// 1.0, presence 0.0, budget -1), which clears the global rather than
-        /// leaving it standing, mapped to an omitted field exactly as
-        /// `RequestDefaults.from` maps it.
-        func requestDefaults(from opts: ServerOptions) -> APIClient.RequestDefaults {
-            var d = APIClient.RequestDefaults.from(opts)
+        func thinkingForRequest(_ options: ServerOptions, inheritGeneration: Bool) -> Bool {
+            enableThinking || (!inheritGeneration && options.defaultEnableThinking)
+        }
+
+        /// Local servers resolve inherited generation defaults; explicit agent
+        /// values, including neutral values, stay in the request. Remote clients
+        /// retain their saved sampling behavior.
+        func requestDefaults(from opts: ServerOptions, inheritGeneration: Bool = false) -> APIClient.RequestDefaults {
+            var d = inheritGeneration ? APIClient.RequestDefaults() : APIClient.RequestDefaults.from(opts)
+            d.inheritGeneration = inheritGeneration
+            d.temperatureOverride = temperature
+            d.maxTokensOverride = maxTokens
+            if inheritGeneration {
+                d.enablePLD = opts.perRequestEnablePLD.asOptionalBool
+                d.enableDrafter = opts.perRequestEnableDrafter.asOptionalBool
+                d.topK = topK
+                d.repeatPenalty = repeatPenalty
+                d.presencePenalty = presencePenalty
+                d.reasoningBudget = reasoningBudget
+            } else {
+                if let v = topK { d.topK = v > 0 ? v : nil }
+                if let v = repeatPenalty { d.repeatPenalty = v != 1.0 ? v : nil }
+                if let v = presencePenalty { d.presencePenalty = v != 0.0 ? v : nil }
+                if let v = reasoningBudget { d.reasoningBudget = v >= 0 ? v : nil }
+            }
             if let v = topP { d.topP = v }
-            if let v = topK { d.topK = v > 0 ? v : nil }
-            if let v = repeatPenalty { d.repeatPenalty = v != 1.0 ? v : nil }
-            if let v = presencePenalty { d.presencePenalty = v != 0.0 ? v : nil }
-            if let v = reasoningBudget { d.reasoningBudget = v >= 0 ? v : nil }
             return d
         }
 
-        /// The tools to ADVERTISE: none unless the loop is actually running.
-        /// (`tools` itself stays the dispatch allow-list, which must keep
-        /// `searchDocuments` for docs-only turns.)
+        /// The tools to ADVERTISE: none unless the Tools toggle is on.
         var advertisedTools: Set<AgentToolKind> { agentMode ? tools : [] }
+
+        /// The tools this turn may RUN. With Tools off the loop still runs for
+        /// MCP or an attached folder, and a model re-calls built-ins it saw in
+        /// history — so only the document search survives.
+        var dispatchTools: Set<AgentToolKind> {
+            agentMode ? tools : tools.intersection([.searchDocuments])
+        }
+
+        /// This turn with the Tools switch off; MCP and an attached folder keep
+        /// their say.
+        func revokingTools(_ revoked: Bool) -> TurnConfig {
+            guard revoked else { return self }
+            var c = self
+            c.agentMode = false
+            return c
+        }
     }
 
     // MARK: - Per-turn sampling
@@ -336,6 +435,9 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     // MARK: - Convenience accessors
 
     private var server: ServerManager { appState.server }
+    private func requestModelId(_ config: TurnConfig) -> String? {
+        server.chatRequestModelId(selectedPath: config.modelPath ?? appState.selectedModelPath)
+    }
     private var mcpManager: MCPManager { appState.mcpManager }
     private func session(_ id: UUID) -> ChatSession? {
         appState.chatSessions.first { $0.id == id }
@@ -380,11 +482,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     private func beginLiveTokenCount(for sessionId: UUID) {
         ledger.setLiveTokens(0, session: sessionId)
         liveTokensBySession[sessionId] = 0
+        setPhase(.generating, for: sessionId)
     }
 
     /// Stream one text/reasoning delta into the session and tally it toward the
     /// live token count. The published dict advances only when the coalescer
-    /// actually flushes (≤20 Hz), so the live readout never adds per-token churn.
+    /// actually flushes (≤10 Hz), so the live readout never adds per-token churn.
     private func streamDelta(content: String = "", reasoning: String = "",
                              coalescer: inout StreamCoalescer, to sessionId: UUID) {
         ledger.setLiveTokens(ledger.liveTokens(session: sessionId) + 1, session: sessionId)
@@ -409,6 +512,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         for sid in ledger.activeSessionIds { stop(sessionId: sid) }
     }
 
+    /// Tools switched off mid-turn: the running turn's next round and next
+    /// tool call see it (the turn itself keeps going for MCP or a folder).
+    func revokeTools(sessionId: UUID) {
+        ledger.revokeTools(session: sessionId)
+    }
+
     /// Stop one session's in-flight turn; other sessions keep streaming.
     func stop(sessionId: UUID) {
         guard ledger.activeSessionIds.contains(sessionId) else { return }
@@ -416,6 +525,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         tasks[sessionId] = nil
         ledger.endAll(session: sessionId)
         liveTokensBySession.removeValue(forKey: sessionId)
+        endActivity(for: sessionId)
         // Belt and braces on the meter: the cancelled generation's own `defer`
         // clears it as it unwinds, but a card left behind on a stopped turn is a
         // permanent fake progress bar.
@@ -431,10 +541,13 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
     /// End a turn from its own task's unwind. Token-gated: a superseded task
     /// presents a stale token and touches NOTHING (its successor owns the slot).
-    private func endTurn(sessionId: UUID, token: UUID) {
-        guard ledger.end(session: sessionId, token: token) else { return }
+    @discardableResult
+    private func endTurn(sessionId: UUID, token: UUID,
+                         outcome: SidebarActivity.Outcome = .finished) -> Bool {
+        guard ledger.end(session: sessionId, token: token) else { return false }
         tasks[sessionId] = nil
         liveTokensBySession.removeValue(forKey: sessionId)
+        endActivity(for: sessionId, outcome: outcome)
         if mediaProgressSessionId == sessionId {
             mediaProgress = nil
             mediaProgressSessionId = nil
@@ -446,25 +559,19 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         appState.finishRevisions(in: sessionId)
         appState.saveChatHistory()
         publishTurnState()
-    }
-
-    /// Apple's on-device model answers with no mlx-serve process, so the
-    /// server gate does not apply to it.
-    nonisolated static func canRunTurn(serverRunning: Bool, apple: Bool) -> Bool {
-        apple || serverRunning
+        return true
     }
 
     func runTurn(sessionId: UUID,
                  userText: String,
                  images: [ChatImage]?,
-                 videos: [ChatVideo]? = nil,
+                 videos: [ChatVideo]?,
                  audio: [ChatAudio]?,
                  config: TurnConfig,
                  approval: @escaping (APIClient.ToolCall) async -> Bool) {
         let text = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || images != nil || videos != nil || audio != nil,
-              Self.canRunTurn(serverRunning: server.status == .running,
-                              apple: appState.useAppleModel) else { return }
+              server.status == .running else { return }
 
         // A new submission to the SAME session supersedes its in-flight turn.
         // Other sessions' turns are untouched — the engine is multi-turn.
@@ -490,6 +597,24 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         }
     }
 
+    /// Carry on a transcript that ends on a tool result (a scheduled run resumed after its approval): the model
+    /// answers the result itself, and no user message is added.
+    func resumeTurn(sessionId: UUID, config: TurnConfig,
+                    approval: @escaping (APIClient.ToolCall) async -> Bool) {
+        guard Self.endsOnToolResult(session(sessionId)?.messages ?? []),
+              server.status == .running else { return }
+        stop(sessionId: sessionId)
+        let token = ledger.begin(session: sessionId)
+        publishTurnState()
+        runAgentTurn(sessionId: sessionId, text: nil, images: nil, audio: nil,
+                     config: config, token: token, approval: approval)
+    }
+
+    /// Whether the last message the MODEL will see is a tool result (display-only summaries aside).
+    nonisolated static func endsOnToolResult(_ messages: [ChatMessage]) -> Bool {
+        messages.last { !$0.isAgentSummary }?.toolCallId != nil
+    }
+
     /// Regenerate the last reply: drop the last user turn (and whatever
     /// followed it — the old assistant reply, any tool-call chain) and
     /// resubmit that same user text as a fresh turn. Reuses `runTurn` rather
@@ -502,6 +627,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         else { return }
         let text = msgs[lastUserIdx].content
         let images = msgs[lastUserIdx].images
+        let videos = msgs[lastUserIdx].videos
         let audio = msgs[lastUserIdx].audio
         // The reply about to be destroyed. `truncateMessages` drops everything
         // from the last user turn onward, so this is the only moment it can be
@@ -509,7 +635,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         // answer is the whole reason the pager exists.
         let replaced = msgs[(lastUserIdx + 1)...].last { $0.role == .assistant && !$0.content.isEmpty }
         appState.truncateMessages(in: sessionId, keepingFirst: lastUserIdx)
-        runTurn(sessionId: sessionId, userText: text, images: images, audio: audio,
+        runTurn(sessionId: sessionId, userText: text, images: images, videos: videos, audio: audio,
                 config: config, approval: approval)
         // AFTER runTurn, which opens with `stop(sessionId:)` — and stop is a
         // turn exit, so a seed placed before it would be spent immediately.
@@ -529,9 +655,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     func continueReply(sessionId: UUID, config: TurnConfig) {
         guard ContinueReply.isEligible(session(sessionId)?.messages ?? [],
                                        serverRunning: server.status == .running,
-                                       busy: composerState(for: sessionId) != .idle,
-                                       engine: server.chatModelInfo?.engine,
-                                       apple: appState.useAppleModel)
+                                       busy: composerState(for: sessionId) != .idle)
         else { return }
         stop(sessionId: sessionId)
         let token = ledger.begin(session: sessionId)
@@ -543,6 +667,88 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         publishTurnState()
         runPlainTurn(sessionId: sessionId, text: "", images: nil, audio: nil,
                      config: config, token: token, continuing: true)
+    }
+
+    private var contextMeasurements: [UUID: Int] = [:]
+    private var contextCalibration: [UUID: Double] = [:]
+    private var contextFailures: [UUID: ContextCheckpoint] = [:]
+
+    private func calibrateContext(_ usage: TokenUsage, sessionId: UUID) {
+        if let estimate = contextMeasurements[sessionId], estimate > 0 {
+            contextCalibration[sessionId] = max(contextCalibration[sessionId] ?? 1,
+                                               Double(usage.promptTokens) / Double(estimate))
+        }
+    }
+
+    func prepareCompactedContext(api: APIClient, sessionId: UUID, config: TurnConfig,
+                                         context: Int, tools: String?,
+                                         buildMessages: ([ChatMessage]) -> [[String: Any]]) async throws -> [[String: Any]] {
+        for _ in 0..<8 {
+            try Task.checkCancellation()
+            guard let current = session(sessionId) else { throw CancellationError() }
+            let source = current.messages
+            let raw = ContextCompaction.transcript(source)
+            let sourceDigest = ContextCompaction.fingerprint(raw)
+            func checkedSessionIndex() throws -> Int {
+                try Task.checkCancellation()
+                guard let index = appState.chatSessions.firstIndex(where: { $0.id == sessionId }),
+                      ContextCompaction.fingerprint(ContextCompaction.transcript(appState.chatSessions[index].messages)) == sourceDigest
+                else { throw ContextCompaction.Failure.changedHistory }
+                return index
+            }
+            let messages = ContextCompaction.appendingSummary(to: buildMessages(source), source: source)
+            let measurement: Int?
+            do {
+                measurement = try await ContextCompactionRunner.tokensIfNearLimit(api: api, port: server.port,
+                    messages: messages, tools: tools, context: context, output: turnMaxTokens(config),
+                    calibration: contextCalibration[sessionId] ?? 1)
+            } catch {
+                if error is CancellationError { throw error }
+                _ = try checkedSessionIndex()
+                return messages
+            }
+            _ = try checkedSessionIndex()
+            guard let measured = measurement else {
+                contextMeasurements.removeValue(forKey: sessionId)
+                return messages
+            }
+            let calibrated = Int(Double(measured) * (contextCalibration[sessionId] ?? 1))
+            if !ContextCompaction.needsCompaction(tokens: calibrated, context: context, output: turnMaxTokens(config)) {
+                contextMeasurements[sessionId] = measured
+                return messages
+            }
+            guard let plan = ContextCompaction.plan(source) else { return messages }
+            let digest = ContextCompaction.fingerprint(Array(raw.prefix(plan.boundary + 1)))
+            let boundary = ContextCheckpoint(boundaryID: raw[plan.boundary].id, digest: digest)
+            if contextFailures[sessionId] == boundary { return messages }
+            if source.contains(where: {
+                $0.contextCheckpoint?.boundaryID == raw[plan.boundary].id && $0.contextCheckpoint?.digest == digest
+            }) { return messages }
+            print("[ContextCompaction] start session=\(sessionId) tokens=\(calibrated) context=\(context)")
+            let marker: ChatMessage
+            do {
+                marker = try await ContextCompactionRunner.summarize(source: source, boundary: plan.boundary,
+                    api: api, port: server.port, model: requestModelId(config), context: context)
+            } catch {
+                if error is CancellationError { throw error }
+                _ = try checkedSessionIndex()
+                contextFailures[sessionId] = boundary
+                print("[ContextCompaction] failed session=\(sessionId) boundary=\(boundary.boundaryID): \(error.localizedDescription) Using existing history; this boundary will not be retried.")
+                return messages
+            }
+            let index = try checkedSessionIndex()
+            // Preserve updateLastMessage's streaming target, including Continue.
+            let insertion = appState.chatSessions[index].messages.last?.isStreaming == true
+                ? appState.chatSessions[index].messages.count - 1 : appState.chatSessions[index].messages.count
+            appState.chatSessions[index].messages.insert(marker, at: insertion)
+            contextFailures.removeValue(forKey: sessionId)
+            appState.chatSessions[index].updatedAt = Date()
+            appState.saveChatHistory()
+            print("[ContextCompaction] committed session=\(sessionId) boundary=\(marker.contextCheckpoint!.boundaryID)")
+        }
+        try Task.checkCancellation()
+        guard let current = session(sessionId) else { throw CancellationError() }
+        return ContextCompaction.appendingSummary(to: buildMessages(current.messages), source: current.messages)
     }
 
     // MARK: - Plain chat
@@ -567,23 +773,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
         // Build the request from the session (its source of truth). We append
         // the streaming placeholder AFTER this so it never lands in the
-        // request — same pattern the agent loop uses. Image/video handling:
-        // only the latest user message's attachments are sent (older turns'
-        // are stripped for bandwidth).
-        let sessionMsgs = session(sessionId)?.messages ?? []
-        let lastUserIdx = sessionMsgs.lastIndex { $0.role == .user }
+        // request — same pattern the agent loop uses. Attachments: every user
+        // message's when the server preprocesses (it renders each where it was
+        // sent); Gemma's raw-pixel format (~9 MB an image) keeps only the latest.
         let useServerPreprocess = wantsServerImagePreprocess
-        let history: [[String: Any]] = sessionMsgs.enumerated().map { i, msg in
-            if i == lastUserIdx, msg.role == .user {
-                let imgs = msg.images ?? []
-                let vids = msg.videos ?? []
-                let clips = msg.audio ?? []
-                if !imgs.isEmpty || !vids.isEmpty || !clips.isEmpty {
-                    return ["role": "user", "content": Self.buildMultimodalContent(text: msg.content, images: imgs, videos: vids, audio: clips, serverPreprocess: useServerPreprocess)]
-                }
-            }
-            return Self.plainHistoryDict(msg)
-        }
+        let history = Self.buildPlainHistory(messages: session(sessionId)?.messages ?? [],
+                                             serverPreprocess: useServerPreprocess)
         // Plain chat: no synthesized system message (see the long note in the
         // original ChatView implementation — a "formatNudge" system message was
         // routinely read by the model AS the user's input). Two exceptions, both
@@ -591,28 +786,24 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         // mode's style guidance (so spoken answers stay short and Markdown-free).
         // They share ONE system message, persona first.
         var messagesArray = history
-        var plainSystemBits: [String] = []
         let persona = config.systemPromptPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !persona.isEmpty { plainSystemBits.append(persona) }
-        if config.voiceStyle {
-            // `hasPersona`: with an agent above it, the voice guidance must not
-            // name the assistant after the app's wake phrase — it's appended last,
-            // so that name would override the persona (live: an agent said it was
-            // called Jarvis).
-            plainSystemBits.append(VoicePrompt.systemPrompt(
-                phrase: config.wakePhrase ?? appState.serverOptions.wakePhrase,
-                hasPersona: !persona.isEmpty))
-        }
+        // `hasPersona`: with an agent above it, the voice guidance must not
+        // name the assistant after the app's wake phrase — it's appended last,
+        // so that name would override the persona (live: an agent said it was
+        // called Jarvis).
+        let voiceGuidance = config.voiceStyle
+            ? VoicePrompt.systemPrompt(phrase: config.wakePhrase ?? appState.serverOptions.wakePhrase,
+                                       hasPersona: !persona.isEmpty)
+            : ""
         // Third explicit ask: a skill the user invoked by NAME (`/music3 …`).
         // Plain chat builds its own system message, so this is a SECOND
         // construction site — the agent loop's injection does not cover it
         // (live: /music3 with Tools off answered from the model's own head).
         let invokedSkill = AgentPrompt.skillManager.invokedSkill(for: text)
-        if !invokedSkill.isEmpty { plainSystemBits.append(invokedSkill) }
-        if !plainSystemBits.isEmpty {
-            messagesArray.insert(["role": "system",
-                                  "content": plainSystemBits.joined(separator: "\n\n")],
-                                 at: 0)
+        if let system = Self.plainSystemPrompt(persona: persona, voiceGuidance: voiceGuidance,
+                                               invokedSkill: invokedSkill,
+                                               grounding: SystemGrounding.dateLine()) {
+            messagesArray.insert(["role": "system", "content": system], at: 0)
         }
 
         // Streaming placeholder for the UI — appended AFTER the request body is
@@ -641,32 +832,40 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     private func streamPlainResponse(api: APIClient, sessionId: UUID,
                                      messages: [[String: Any]], config: TurnConfig,
                                      token: UUID, continuing: Bool = false) async {
+        var failed = false
         do {
-            let thinking = config.enableThinking || appState.serverOptions.defaultEnableThinking
-            let stream: AsyncThrowingStream<SSEEvent, Error>
-            if appState.useAppleModel {
-                // Apple's on-device model needs no server and no load.
-                stream = AppleFoundationChat.stream(
-                    messages: messages,
-                    temperature: turnTemperature(config, default: appState.serverOptions.defaultTemperature))
+            var messages = messages
+            if server.chatIsLocal {
+                await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
+                let context = AgentEngine.effectiveContextLength(appContextSize: appState.contextSize,
+                    modelContextLength: server.chatModelInfo?.contextLength)
+                let systems = messages.prefix { ($0["role"] as? String) == "system" }
+                messages = try await prepareCompactedContext(api: api, sessionId: sessionId,
+                    config: config, context: context, tools: nil) { source in
+                        Array(systems) + Self.buildPlainHistory(messages: source, serverPreprocess: self.wantsServerImagePreprocess)
+                    }
             } else {
+                messages = ContextCompaction.appendingSummary(to: messages, source: session(sessionId)?.messages ?? [])
+            }
+            let thinking = config.thinkingForRequest(appState.serverOptions,
+                                                      inheritGeneration: server.chatIsLocal)
             // A media-first server runs headless (no default model) — hot-load
             // the selected chat model once so the request below resolves.
             await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
             // Pin the request to the active model (server-resolved default if
             // nil) so hot-switch can finish in-flight requests on the old model.
-            stream = api.streamChat(
+            let stream = api.streamChat(
                 port: server.port,
                 messages: messages,
                 maxTokens: turnMaxTokens(config),
                 temperature: turnTemperature(config, default: appState.serverOptions.defaultTemperature),
                 enableThinking: thinking,
                 reasoningEffort: config.reasoningEffortParam(thinking: thinking),
-                defaults: config.requestDefaults(from: appState.serverOptions),
-                modelId: server.chatModelId,
+                defaults: config.requestDefaults(from: appState.serverOptions,
+                                                  inheritGeneration: server.chatIsLocal),
+                modelId: requestModelId(config),
                 continueFinalMessage: continuing
             )
-            }
             var coalescer = StreamCoalescer()
             beginLiveTokenCount(for: sessionId)
             for try await event in stream {
@@ -677,6 +876,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 case .reasoning(let text):
                     streamDelta(reasoning: text, coalescer: &coalescer, to: sessionId)
                 case .usage(let usage):
+                    calibrateContext(usage, sessionId: sessionId)
                     applyStreamBatch(coalescer.drain(), to: sessionId)
                     // A continuation streams into a message that already
                     // carries a generation's worth of tokens, so the counts
@@ -699,6 +899,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     break
                 }
             }
+            try Task.checkCancellation()   // a cancelled stream ends rather than throws
             applyStreamBatch(coalescer.drain(), to: sessionId)   // flush the trailing batch
         } catch is CancellationError {
             // Stopped by user (`stop(sessionId:)`) or superseded by a new
@@ -711,23 +912,50 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             print("[ChatTurnEngine] Chat error: \(error)")
             try? "Chat error: \(error)\n".write(toFile: NSString(string: "~/.mlx-serve/debug.log").expandingTildeInPath, atomically: true, encoding: .utf8)
             appendErrorNotice(error, to: sessionId)
+            failed = true
         }
         appState.updateLastMessage(in: sessionId, streaming: false)
         appState.saveChatHistory()
-        endTurn(sessionId: sessionId, token: token)
+        if failed {
+            endTurn(sessionId: sessionId, token: token, outcome: .attention)
+            return
+        }
+        // Plain chat never asks for tool approval, and the note runs with this
+        // same config, so the closure is never called.
+        resumeWithSteeringNote(sessionId: sessionId, token: token, config: config, approval: { _ in false })
     }
 
     // MARK: - Agent mode (native tool calling)
 
-    private func runAgentTurn(sessionId: UUID, text: String,
+    /// The reply placeholder shown while MCP servers connect and the request is
+    /// built; the round's own streaming message replaces it. Without it the chat
+    /// showed nothing until then.
+    private var pendingReplies = PendingReplyPlaceholders()
+
+    private func showPendingReply(turn: UUID, in sessionId: UUID) {
+        guard let placeholder = pendingReplies.show(turn: turn, in: sessionId) else { return }
+        appState.appendMessage(to: sessionId, message: placeholder)
+    }
+
+    /// Remove this turn's placeholder. Called before anything else is appended
+    /// and before the history is read, so it never reaches the model or the transcript.
+    private func dropPendingReply(turn: UUID) {
+        guard let p = pendingReplies.drop(turn: turn) else { return }
+        appState.discardTransientMessage(in: p.session, messageId: p.message)
+    }
+
+    /// - Parameter text: the user's message; nil resumes a transcript that already ends on a tool result.
+    private func runAgentTurn(sessionId: UUID, text: String?,
                               images: [ChatImage]?, videos: [ChatVideo]? = nil, audio: [ChatAudio]?,
                               config: TurnConfig, token: UUID,
                               approval: @escaping (APIClient.ToolCall) async -> Bool) {
-        var userMsg = ChatMessage(role: .user, content: text)
-        userMsg.images = images
-        userMsg.videos = videos
-        userMsg.audio = audio
-        appState.appendMessage(to: sessionId, message: userMsg)
+        if let text {
+            var userMsg = ChatMessage(role: .user, content: text)
+            userMsg.images = images
+            userMsg.videos = videos
+            userMsg.audio = audio
+            appState.appendMessage(to: sessionId, message: userMsg)
+        }
 
         let api = APIClient()
         let workDir = config.workingDirectory
@@ -744,12 +972,19 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
         tasks[sessionId] = Task { [weak self] in
             guard let self else { return }
+            self.showPendingReply(turn: token, in: sessionId)
             // Lazy-spawn MCP servers if MCP mode is on. Idempotent — already-connected servers are skipped.
             if config.mcpMode {
                 // Inherit the chat's working directory so filesystem/shell MCP servers anchor at the
                 // same dir the agent's built-in tools use. Per-entry `cwd` in mcp.json still wins.
                 self.mcpManager.defaultCwd = config.workingDirectory
                 await self.mcpManager.startEnabled()
+                // Stopped while servers started: end the turn without a word.
+                if Task.isCancelled {
+                    self.dropPendingReply(turn: token)
+                    self.endTurn(sessionId: sessionId, token: token)
+                    return
+                }
                 // Surface startup failures inline in chat — otherwise they're hidden behind the
                 // marketplace gear icon and the user just sees "MCP doesn't seem to do anything".
                 if !self.mcpManager.startErrors.isEmpty {
@@ -764,31 +999,42 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         role: .assistant,
                         content: "⚠️ MCP startup issues:\n\n\(lines)\n\n\(hint)"
                     )
+                    // The warning goes above the placeholder, which stays last.
+                    self.dropPendingReply(turn: token)
                     self.appState.appendMessage(to: sessionId, message: warning)
+                    self.showPendingReply(turn: token, in: sessionId)
                 }
             }
             do {
+                // Swap the placeholder for the round's own streaming message:
+                // nothing awaits before that message is appended, so it never blinks.
+                self.dropPendingReply(turn: token)
                 try await self.runAgentLoop(api: api, sessionId: sessionId, config: config,
                                             workingDirectory: workDir, approval: approval)
             } catch is CancellationError {
+                self.dropPendingReply(turn: token)
                 // Stopped by user or superseded — `stop(sessionId:)` already
                 // cleared the streaming flag, and a successor turn may be
                 // streaming into this session already. Release only OUR slot.
                 self.endTurn(sessionId: sessionId, token: token)
                 return
             } catch {
+                self.dropPendingReply(turn: token)
                 print("[ChatTurnEngine] Agent error: \(error)")
                 try? "Agent error: \(error)\n".write(toFile: NSString(string: "~/.mlx-serve/debug.log").expandingTildeInPath, atomically: true, encoding: .utf8)
                 self.appendErrorNotice(error, to: sessionId)
+                self.appState.saveChatHistory()
+                self.endTurn(sessionId: sessionId, token: token, outcome: .attention)
+                return
             }
             self.appState.saveChatHistory()
-            self.endTurn(sessionId: sessionId, token: token)
+            self.resumeWithSteeringNote(sessionId: sessionId, token: token, config: config, approval: approval)
         }
     }
 
     /// Agent loop: call model with tools (streaming), execute tool calls, feed results back, repeat.
     /// Stops when the model responds with content (no tool calls) or after 150 iterations.
-    private func runAgentLoop(api: APIClient, sessionId: UUID, config: TurnConfig,
+    private func runAgentLoop(api: APIClient, sessionId: UUID, config turnConfig: TurnConfig,
                               workingDirectory initialWorkDir: String?,
                               approval: @escaping (APIClient.ToolCall) async -> Bool) async throws {
         var workingDirectory = initialWorkDir
@@ -820,6 +1066,9 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
         for iteration in 0..<maxIterations {
             try Task.checkCancellation()
+            // Tools switched off mid-turn withdraw the OFFER; the system prompt
+            // stays the turn's, so it never claims a folder that is not there.
+            let config = turnConfig.revokingTools(ledger.toolsRevoked(session: sessionId))
 
             // Session deleted mid-turn → the turn is orphaned. Bail before
             // issuing another request: with the session gone every append
@@ -828,21 +1077,29 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             guard session(sessionId) != nil else { return }
 
             // Build message history for API
+            if server.chatIsLocal {
+                await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
+                try Task.checkCancellation()
+            }
             let turnMax = turnMaxTokens(config)
             let contextLength = AgentEngine.effectiveContextLength(
                 appContextSize: appState.contextSize,
-                modelContextLength: server.chatModelInfo?.contextLength,
-                apple: appState.useAppleModel
+                modelContextLength: server.chatModelInfo?.contextLength
             )
             let useServerPreprocess = wantsServerImagePreprocess
-            var history = AgentEngine.buildAgentHistory(
-                messages: session(sessionId)?.messages ?? [],
-                contextLength: contextLength,
-                maxTokens: turnMax,
-                buildMultimodalContent: { text, images in
-                    Self.buildMultimodalContent(text: text, images: images, serverPreprocess: useServerPreprocess)
-                }
-            )
+            let buildHistory: ([ChatMessage]) -> [[String: Any]] = { source in
+                AgentEngine.buildAgentHistory(
+                    messages: source,
+                    contextLength: contextLength,
+                    maxTokens: turnMax,
+                    buildMultimodalContent: { text, msg in
+                        Self.buildMultimodalContent(text: text, images: msg.images ?? [], videos: msg.videos ?? [],
+                                                    audio: msg.audio ?? [], serverPreprocess: useServerPreprocess)
+                    },
+                    historyImages: useServerPreprocess
+                )
+            }
+            let history = buildHistory(session(sessionId)?.messages ?? [])
             let userMsg = history.last { ($0["role"] as? String) == "user" }?["content"] as? String ?? ""
             let mcpToolsJSON = config.mcpMode ? mcpManager.toolDefinitionsJSON() : nil
             let mcpListing = config.mcpMode ? mcpManager.toolListingForPrompt() : ""
@@ -850,7 +1107,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             // Volatile context that changes mid-session — kept OUT of the
             // stable prefix and appended at the very end (see composeSystemPrompt).
             var agentVolatileTail = ""
-            if config.agentMode {
+            if turnConfig.agentMode {
                 let skills = AgentPrompt.skillManager.matchingSkills(for: userMsg)
                 // Stable, cacheable core: base instructions + execution
                 // environment + memory instructions + MCP listing. The model's
@@ -897,12 +1154,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             // A skill invoked by NAME (`/music3 …`) works in every mode: the
             // user asked for it explicitly, so it does not wait for the agent
             // loop's trigger matching (which also covers it, above).
-            if !config.agentMode {
+            if !turnConfig.agentMode {
                 agentVolatileTail += AgentPrompt.skillManager.invokedSkill(for: userMsg)
             }
             // Attached-docs section for the modes whose base prompt doesn't
             // already explain the searchDocuments tool.
-            if let index = config.documentIndex, config.agentMode || config.mcpMode {
+            if let index = config.documentIndex, turnConfig.agentMode || turnConfig.mcpMode {
                 systemPrompt += AgentPrompt.attachedDocumentsSection(
                     folderName: index.folderName, fileCount: indexedFileCount(index))
             }
@@ -934,15 +1191,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     phrase: config.wakePhrase ?? appState.serverOptions.wakePhrase,
                     hasPersona: !config.systemPromptPrefix.isEmpty)
             }
-            var messages: [[String: Any]] = [["role": "system", "content": systemPrompt]]
-            // Some models (e.g. Gemma 4 E4B) can't generate after tool results without
-            // a user message. Add a nudge so the model knows to synthesize a response —
-            // asks explicitly for a short plain-text summary when finished so the user
-            // never sees a conversation that ends on a bare tool-call echo.
-            if let lastRole = history.last?["role"] as? String, lastRole == "tool" {
-                history.append(["role": "user", "content": "Continue. If the task is complete, reply with a short plain-text summary for the user (what got done, where it lives, any caveats) — no tool calls, no JSON. If more work is needed, make the next tool call."])
-            }
-            messages.append(contentsOf: history)
+            var messages = AgentEngine.requestMessages(systemPrompt: systemPrompt, history: history)
 
             AgentEngine.dumpDebugRequest(messages: messages, maxTokens: turnMax)
 
@@ -958,24 +1207,23 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             let combinedToolsJSON = Self.combinedToolsJSON(
                 tools: config.advertisedTools,
                 mcpToolsJSON: mcpToolsJSON,
-                // The docs tool normally rides along with an attached folder;
-                // on-device there is no room for a third definition.
-                docsToolJSON: config.documentIndex != nil && !appState.useAppleModel
-                    ? AgentPrompt.searchDocumentsToolJSON : nil
+                // The docs tool rides along with an attached folder.
+                docsToolJSON: config.documentIndex != nil ? AgentPrompt.searchDocumentsToolJSON : nil
             )
-            let stream: AsyncThrowingStream<SSEEvent, Error>
-            if appState.useAppleModel {
-                // The on-device model's tool calls come back OUT of its
-                // session as `.toolCalls`, so the loop below — approvals,
-                // repetition guard, logging — is the same one every model runs.
-                stream = AppleFoundationChat.stream(
-                    messages: messages, toolsJSON: combinedToolsJSON,
-                    temperature: turnTemperature(config, default: Self.agentLoopTemperature))
+            if server.chatIsLocal {
+                await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
+                messages = try await prepareCompactedContext(api: api, sessionId: sessionId,
+                    config: config, context: contextLength, tools: combinedToolsJSON) { source in
+                    AgentEngine.requestMessages(systemPrompt: systemPrompt, history: buildHistory(source))
+                }
+                AgentEngine.dumpDebugRequest(messages: messages, maxTokens: turnMax)
             } else {
+                messages = ContextCompaction.appendingSummary(to: messages, source: session(sessionId)?.messages ?? [])
+            }
             // Headless (media-first) server → ensure the selected chat model
             // is loaded + promoted before the alias-addressed request.
             await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
-            stream = api.streamChat(
+            let stream = api.streamChat(
                 port: server.port,
                 messages: messages,
                 maxTokens: turnMaxTokens(config),
@@ -983,10 +1231,10 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 enableThinking: config.enableThinking,
                 reasoningEffort: config.reasoningEffortParam(thinking: config.enableThinking),
                 toolsJSON: combinedToolsJSON,
-                defaults: config.requestDefaults(from: appState.serverOptions),
-                modelId: server.chatModelId
+                defaults: config.requestDefaults(from: appState.serverOptions,
+                                                  inheritGeneration: server.chatIsLocal),
+                modelId: requestModelId(config)
             )
-            }
 
             // No client-side stream watchdog: long generations (large
             // contexts, big batches, slow sampling on big MoE) can legitimately
@@ -1007,6 +1255,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     case .reasoning(let text):
                         self.streamDelta(reasoning: text, coalescer: &coalescer, to: sessionId)
                     case .usage(let usage):
+                        self.calibrateContext(usage, sessionId: sessionId)
                         self.applyStreamBatch(coalescer.drain(), to: sessionId)
                         appState.updateLastMessage(in: sessionId, usage: usage)
                         self.setLiveTokens(usage.completionTokens, for: sessionId)   // reconcile to the authoritative count
@@ -1023,6 +1272,9 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         break
                     }
                 }
+                // A cancelled stream ENDS rather than throws, so Stop is checked
+                // here and after every wait below, before anything is written.
+                try Task.checkCancellation()
                 // Flush the trailing batch so the message content is complete
                 // before the post-stream truncation/pad checks read it back.
                 self.applyStreamBatch(coalescer.drain(), to: sessionId)
@@ -1041,6 +1293,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             } catch is CancellationError {
                 throw CancellationError()
             }
+            try Task.checkCancellation()
             appState.updateLastMessage(in: sessionId, streaming: false)
 
             // A repetition-loop cut ENDS the turn, ahead of every recovery path
@@ -1215,6 +1468,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             // user's intent is visible in the transcript.
             var roundOutputs: [String] = []
             var roundHandles: [String] = []
+            setPhase(.tool, for: sessionId)
             for tc in receivedToolCalls {
                 try Task.checkCancellation()
 
@@ -1222,6 +1476,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 // one decision, made when the agent was configured, instead of a
                 // dialog per call.
                 let approved = config.autoApprove ? true : await approval(tc)
+                try Task.checkCancellation()
                 guard approved else {
                     let denied = AgentEngine.ToolResult(
                         id: tc.id,
@@ -1264,8 +1519,10 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     },
                     processRegistry: appState.processRegistry,
                     sessionId: sessionId,
-                    allowedTools: config.tools
+                    // Re-read: Tools can go off while this round streamed.
+                    allowedTools: config.revokingTools(ledger.toolsRevoked(session: sessionId)).dispatchTools
                 )
+                try Task.checkCancellation()
                 roundOutputs.append(result.output)
                 if let handle = result.backgroundHandle { roundHandles.append(handle) }
 
@@ -1361,6 +1618,11 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 appState.appendMessage(to: sessionId, message: msg)
                 return
             }
+
+            // A note ends the turn after the tool results;
+            // `resumeWithSteeringNote` starts the next one with it.
+            try Task.checkCancellation()
+            if steering.note(for: sessionId) != nil { return }
         }
 
         // Max iterations reached
@@ -1447,6 +1709,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             case .image:  return try await runImageTool(args, onProgress: onProgress)
             case .speech: return try await runSpeechTool(args, onProgress: onProgress)
             case .music:  return try await runMusicTool(args, onProgress: onProgress)
+            case .sound:  return try await runSoundTool(args, onProgress: onProgress)
             case .video:  return try await runVideoTool(args, onProgress: onProgress)
             }
         } catch let missing as MediaToolArgs.MissingArgument {
@@ -1462,7 +1725,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     /// (present locally, or a LAN id whose host has the weights).
     private func notDownloadedNotice(repo: String, name: String, approxGB: String,
                                      window: String, lanId: String?) -> String? {
-        guard lanId == nil, ServerManager.resolveModelDir(repo: repo) == nil else { return nil }
+        guard lanId == nil, ServerManager.resolveModelDir(repo: repo) == nil, !appState.server.hasLocalModel(repo) else { return nil }
         return "The \(window.lowercased()) model “\(name)” isn't downloaded yet, so I can't make that. Open the \(window) generation window once (menu-bar tray ▸ \(window)) to download it (~\(approxGB) GB), then ask me again."
     }
 
@@ -1505,12 +1768,11 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         if let notice = notDownloadedNotice(repo: model.repo, name: model.name,
                                             approxGB: String(format: "%.1f", model.approxDownloadGB),
                                             window: "Audio", lanId: lanId) { return notice }
-        var req = try MediaToolArgs.speech(args, model: model,
+        let req = try MediaToolArgs.speech(args, model: model,
                                            keepResident: s.keepResident, lanId: lanId)
         // Model's own voice, deliberately: `generate_speech` takes no voice
         // argument, and the Audio window's reference clip is transient view
         // state, so there is nothing here that could honestly be cloned from.
-        req.temperature = s.temperature
         let path = try await appState.audioGen.generateForAgent(req, server: appState.server,
                                                                 onProgress: onProgress)
         let caption = "Spoke: “\(req.text)”. Saved to \(path)."
@@ -1530,6 +1792,21 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         let path = try await appState.musicGen.generateForAgent(req, server: appState.server,
                                                                 onProgress: onProgress)
         let caption = "Generated a \(req.durationSeconds)s track for: \(req.prompt). Saved to \(path)."
+        return "\(caption)\n\(AgentMediaInline.mediaRefLine(kind: .audio, path: path))"
+    }
+
+    private func runSoundTool(_ args: [String: String],
+                              onProgress: @escaping (MediaGenProgress) -> Void) async throws -> String {
+        let s = SoundGenSettings.load()
+        let model = s.resolvedModel(models: appState.server.allModels)
+        let lanId = LanPick.lanId(s.modelId)
+        if let notice = notDownloadedNotice(repo: model.repo, name: model.name,
+                                            approxGB: String(format: "%.1f", model.approxDownloadGB),
+                                            window: "Audio", lanId: lanId) { return notice }
+        let req = try MediaToolArgs.sound(args, model: model, keepResident: s.keepResident, lanId: lanId)
+        let path = try await appState.soundGen.generateForAgent(req, server: appState.server,
+                                                                onProgress: onProgress)
+        let caption = String(format: "Generated a %.1fs sound for: %@. Saved to %@.", req.durationSeconds, req.prompt, path)
         return "\(caption)\n\(AgentMediaInline.mediaRefLine(kind: .audio, path: path))"
     }
 
@@ -1567,16 +1844,17 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     /// LAN IP) change mid-session, so they go LAST — a change there re-prefills
     /// only the short tail, not the big cached prefix. Pure → unit-tested.
     /// `persona` (the active agent's system prompt) REPLACES the whole
-    /// composition: an agent's prompt is the entire system prompt, so the
-    /// normal instructions never ride along to compete with it. The
+    /// composition but `grounding`, so the normal instructions never ride along
+    /// to compete with it; grounding states facts, not an identity, and is the
+    /// only way a persona learns today's date. The
     /// agent-prompt body opens with its own identity claim ("You are an
     /// autonomous agent…"), which sat right after the persona and overrode it
     /// (live 2026-07-29: Laguna answered "who are you?" with "I'm poolside
     /// Malibu" under an Elon Musk persona) — the composeSystemPrompt instance
     /// of the voice-prompt "Jarvis" class. Tools still ride the request's
     /// tools JSON, so tool dispatch is unaffected; the agent's prompt has to
-    /// carry anything else it needs (matching plain chat, where a persona is
-    /// already the whole system message). Persona is "" when there's no agent,
+    /// carry anything else it needs, as on the plain-chat path
+    /// (`plainSystemPrompt`). Persona is "" when there's no agent,
     /// and the result is then byte-identical to what this produced before
     /// agents existed.
     nonisolated static func composeSystemPrompt(persona: String = "",
@@ -1584,11 +1862,23 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                                                 volatileTail: String,
                                                 grounding: String) -> String {
         if !persona.isEmpty {
-            return persona.trimmingCharacters(in: .whitespacesAndNewlines)
+            let p = persona.trimmingCharacters(in: .whitespacesAndNewlines)
+            return grounding.isEmpty ? p : p + "\n\n" + grounding
         }
         var p = stable + volatileTail
         if !grounding.isEmpty { p += "\n\n" + grounding }
         return p
+    }
+
+    /// The one system message a plain turn sends, nil when it needs none: plain
+    /// chat synthesizes nothing of its own. A persona carries `grounding`, as on
+    /// the agent path, unless voice guidance follows: it states date and time itself.
+    nonisolated static func plainSystemPrompt(persona: String, voiceGuidance: String,
+                                              invokedSkill: String, grounding: String) -> String? {
+        let personaGrounding = persona.isEmpty || !voiceGuidance.isEmpty ? "" : grounding
+        let text = [persona, personaGrounding, voiceGuidance, invokedSkill]
+            .filter { !$0.isEmpty }.joined(separator: "\n\n")
+        return text.isEmpty ? nil : text
     }
 
     /// Nudge for a tool call cut off by the token cap (the call was NOT
@@ -1642,6 +1932,23 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         case .ready(let files, _): return files
         case .indexing(_, let total): return total
         case .preparing, .failed, nil: return 0
+        }
+    }
+
+    static func buildPlainHistory(messages: [ChatMessage], serverPreprocess: Bool = false) -> [[String: Any]] {
+        let messages = ContextCompaction.activeMessages(messages).filter {
+            $0.contextCheckpoint == nil && !($0.isStreaming && $0.content.isEmpty)
+        }
+        let lastUser = messages.lastIndex { $0.role == .user }
+        return messages.enumerated().map { i, msg in
+            if msg.role == .user, serverPreprocess || i == lastUser {
+                let images = msg.images ?? [], videos = msg.videos ?? [], audio = msg.audio ?? []
+                if !images.isEmpty || !videos.isEmpty || !audio.isEmpty {
+                    return ["role": "user", "content": buildMultimodalContent(text: msg.content, images: images,
+                        videos: videos, audio: audio, serverPreprocess: serverPreprocess)]
+                }
+            }
+            return plainHistoryDict(msg)
         }
     }
 

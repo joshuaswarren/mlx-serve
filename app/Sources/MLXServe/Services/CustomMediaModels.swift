@@ -39,10 +39,17 @@ enum CustomMediaModels {
         if arch.hasPrefix("flux2") {
             return arch.contains("9b") ? .flux2Klein9B_Q4 : .flux2Klein4B_Q4
         }
+        if arch == "krea2_raw" { return .krea2Raw }
         if arch.hasPrefix("krea") { return .krea2Turbo }
         if arch.hasPrefix("mage_flow") || arch == "mageflow" {
             return isEditDir(id) ? .mageFlowEditTurbo : .mageFlowTurbo
         }
+        if arch.hasPrefix("qwen_image") {
+            return id.range(of: "turbo", options: .caseInsensitive) != nil ? .qwenImage21Turbo_8bit : .qwenImage21_8bit
+        }
+        if arch == "moss_image" { return .mossImageSFT_8bit }
+        if arch == "minimax_h3_image" { return .minimaxH3Image_4bit }
+        if arch == "bailingmm_moe_v2_lite" { return .mingImage_8bit }
         return nil
     }
 
@@ -55,23 +62,56 @@ enum CustomMediaModels {
         return nil
     }
 
-    /// Cloning-capable TTS only — Kokoro is voice-mode-only by the catalog
-    /// rule (`ref_audio` there is a named 400), and ACE-Step advertises
-    /// "audio" too but answers the music endpoint.
+    /// Include fixed-voice and cloning TTS. ACE-Step uses the music endpoint.
     private static func audioFamily(arch: String) -> AudioModelPreset? {
-        arch == "qwen3_tts" ? .qwen3TTS06B8bit : nil
+        switch arch {
+        case "qwen3_tts": return .qwen3TTS06B8bit
+        case "dense": return .mingTTS8bit
+        case "kokoro": return .kokoro82M
+        case "gradium_phonon_tts": return .phonon31M
+        case "supertonic": return .supertonic
+        default: return nil
+        }
+    }
+
+    // Speech support alone does not imply voice cloning. Send reference audio only to known cloning families.
+    static func isSpeechModel(_ info: ModelInfo) -> Bool {
+        audioFamily(for: info) != nil
+    }
+
+    private static func audioFamily(for info: ModelInfo) -> AudioModelPreset? {
+        if let modality = info.modality, modality != "speech" { return nil }
+        if let known = audioFamily(arch: info.architecture) { return known }
+        guard info.modality == "speech" else { return nil }
+        let gb = info.bytesOnDisk.map { max(0.1, Double($0) / 1_000_000_000.0) } ?? 2.0
+        let ram = info.bytesOnDisk.map { max(1, Int(ceil(Double($0) / 1_000_000_000.0)) + 1) } ?? 4
+        return .customSpeech(id: info.name, approxDownloadGB: gb, approxRAMGB: ram)
     }
 
     private static func musicFamily(arch: String) -> MusicModelPreset? {
         switch arch {
         case "acestep": return .acestepXLTurbo8bit
+        case "acemusic": return .aceMusicV1Flash
         case "minimax_music3": return .miniMaxMusic3_8bit
+        case "yue2": return .yue2_3B_8bit
+        case "heartmula": return .heartMuLa3B_8bit
         default: return nil
         }
     }
 
+    private static func soundFamily(arch: String) -> SoundModelPreset? {
+        arch == "stable_audio3" ? .stableAudio3SmallSFX : nil
+    }
+
     private static func meshFamily(arch: String) -> Model3DModelPreset? {
-        arch.hasPrefix("hunyuan3d") ? .hunyuan3d21_8bit : nil
+        if arch.hasPrefix("hunyuan3d") { return .hunyuan3d21_8bit }
+        switch arch {
+        case "trellis2": return .trellis2Family
+        case "pixal3d": return .pixal3dFamily
+        case "idol": return .idolFamily
+        case "flito": return .flitoFamily
+        default: return nil
+        }
     }
 
     /// The family download bundle for a declared media arch — the exact
@@ -80,10 +120,12 @@ enum CustomMediaModels {
     /// with, and what its tree is verified against beforehand. nil for archs
     /// no pane serves.
     static func bundle(arch: String, repoId: String) -> MediaBundle? {
+        if arch == "clef" { return .clef(repo: repoId, displayName: repoId, sizeGB: 6.2) }
         if let p = imageFamily(arch: arch, id: repoId) { return p.asCustom(id: repoId).bundle }
         if let p = videoFamily(arch: arch) { return p.asCustom(id: repoId).bundle }
         if let p = audioFamily(arch: arch) { return p.asCustom(id: repoId).bundle }
         if let p = musicFamily(arch: arch) { return p.asCustom(id: repoId).bundle }
+        if let p = soundFamily(arch: arch) { return p.asCustom(id: repoId).bundle }
         if let p = meshFamily(arch: arch) { return p.asCustom(id: repoId).bundle }
         return nil
     }
@@ -99,11 +141,15 @@ enum CustomMediaModels {
     }
 
     static func audioPreset(for id: String, from models: [ModelInfo]) -> AudioModelPreset? {
-        entry(for: id, in: models).flatMap { audioFamily(arch: $0.architecture) }?.asCustom(id: id)
+        entry(for: id, in: models).flatMap { audioFamily(for: $0) }?.asCustom(id: id)
     }
 
     static func musicPreset(for id: String, from models: [ModelInfo]) -> MusicModelPreset? {
         entry(for: id, in: models).flatMap { musicFamily(arch: $0.architecture) }?.asCustom(id: id)
+    }
+
+    static func soundPreset(for id: String, from models: [ModelInfo]) -> SoundModelPreset? {
+        entry(for: id, in: models).flatMap { soundFamily(arch: $0.architecture) }?.asCustom(id: id)
     }
 
     static func meshPreset(for id: String, from models: [ModelInfo]) -> Model3DModelPreset? {
@@ -137,6 +183,11 @@ enum CustomMediaModels {
         return localIds(in: models, excluding: known).compactMap { musicPreset(for: $0, from: models) }
     }
 
+    static func soundPresets(from models: [ModelInfo]) -> [SoundModelPreset] {
+        let known = Set(SoundModelPreset.all.map(\.repo))
+        return localIds(in: models, excluding: known).compactMap { soundPreset(for: $0, from: models) }
+    }
+
     static func meshPresets(from models: [ModelInfo]) -> [Model3DModelPreset] {
         let known = Set(Model3DModelPreset.all.map(\.repo))
         return localIds(in: models, excluding: known).compactMap { meshPreset(for: $0, from: models) }
@@ -167,6 +218,7 @@ extension ImageModelPreset: CustomizableMediaPreset {}
 extension VideoModelPreset: CustomizableMediaPreset {}
 extension AudioModelPreset: CustomizableMediaPreset {}
 extension MusicModelPreset: CustomizableMediaPreset {}
+extension SoundModelPreset: CustomizableMediaPreset {}
 extension Model3DModelPreset: CustomizableMediaPreset {}
 
 // The old pickers' "On This Mac" Section (`CustomModelPickerRows`) retired

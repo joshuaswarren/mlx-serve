@@ -57,6 +57,23 @@ final class ClonedVoiceSynthesizerTests: XCTestCase {
                                unloadClone: unload)
     }
 
+    // MARK: - An agent's system voice (#417)
+
+    func testAnAgentsSystemVoiceSpeaksAndTheAppsPickReturnsAfter() {
+        let system = FakeSystemSynth()
+        var agent: AgentVoice? = .system("com.apple.voice.premium.fr-FR.Daniel")
+        let router = ClonedVoiceSynthesizer(system: system, voice: { nil },
+                                            systemVoice: { ActiveAgentVoice.systemVoiceIdentifier(agent: agent) },
+                                            synthesizeClone: { _, _ in nil }, playClone: { _ in })
+        router.voiceIdentifier = "com.apple.voice.compact.fr-FR.Amelie"
+        var heard: [String?] = []
+        system.onSpoke = { _ in heard.append(system.voiceIdentifier) }
+        router.enqueue("Bonjour.")
+        agent = .system("")
+        router.enqueue("Encore.")
+        XCTAssertEqual(heard, ["com.apple.voice.premium.fr-FR.Daniel", "com.apple.voice.compact.fr-FR.Amelie"])
+    }
+
     // MARK: - Engine selection
 
     func testKokoroEngineSendsAVoiceNotAClip() async {
@@ -328,5 +345,23 @@ final class ClonedVoiceSynthesizerTests: XCTestCase {
         XCTAssertEqual(VoiceCloneClipStore.destinationPath,
                        home + "/.mlx-serve/voice-clips/voice-clone.wav")
         XCTAssertTrue(VoiceCloneClipStore.destinationPath.hasSuffix(".wav"))
+    }
+}
+
+extension ClonedVoiceSynthesizerTests {
+    func testQueuedSentencesKeepTheirOwnVoiceAndStyle() async {
+        let first = NeuralVoice.customTTS(CustomVoice(model: "local/mine", voice: "ryan", instructions: "calm"))
+        let second = NeuralVoice.customTTS(CustomVoice(model: "local/mine", voice: "aiden", seed: 3))
+        var selection = first
+        var seen: [NeuralVoice] = []
+        let router = ClonedVoiceSynthesizer(system: FakeSystemSynth(), voice: { selection },
+            synthesizeClone: { _, voice in seen.append(voice); return Data() }, playClone: { _ in })
+        let drained = expectation(description: "drained")
+        router.onQueueDrained = { drained.fulfill() }
+        router.enqueue("One.")
+        selection = second
+        router.enqueue("Two.")
+        await fulfillment(of: [drained], timeout: 2)
+        XCTAssertEqual(seen, [first, second])
     }
 }

@@ -9,17 +9,21 @@ import SwiftUI
 struct ModelPaletteSheet: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var server: ServerManager
+    @EnvironmentObject var downloads: DownloadManager
 
     @State private var query = ""
     /// Index into the FILTERED rows. Read through `ModelPalette.clamped`, never
     /// raw: typing shrinks the list under it.
     @State private var selection: Int?
+    /// The row the keyboard (or opening) last selected, scrolled into view. The
+    /// mouse moves `selection` alone: scrolling under the pointer would move
+    /// the hover onto another row, and that one would scroll again.
+    @State private var revealed: String?
     @FocusState private var searchFocused: Bool
 
     private var rows: [ModelPaletteRow] {
-        ModelPalette.rows(appleAvailable: AppleFoundationChat.availability.isAvailable,
-                          local: appState.localModels,
-                          lan: server.lanModels(capability: "chat"))
+        ModelPalette.rows(local: appState.localModels,
+                          lan: server.lanModels(capability: "chat"), served: server.allModels)
     }
 
     private var matches: [ModelPaletteRow] { ModelPalette.filtered(rows, query: query) }
@@ -27,9 +31,7 @@ struct ModelPaletteSheet: View {
     /// The row the chat is on right now, so it opens on the model already
     /// answering and ⌘L + Return is a no-op.
     private var currentTag: String {
-        ChatModelSelection.tag(localPath: appState.selectedModelPath,
-                               lanChatModelId: server.lanChatModelId,
-                               apple: appState.useAppleModel)
+        appState.chatModelTag
     }
 
     var body: some View {
@@ -50,7 +52,7 @@ struct ModelPaletteSheet: View {
         // right behaviour and nothing intercepts the binding.
         .onExitCommand { close() }
         .onAppear {
-            selection = ModelPalette.selection(in: matches, current: currentTag)
+            select(ModelPalette.selection(in: matches, current: currentTag))
             // Async so the focus lands after the sheet becomes key — the same
             // turn the quick launcher's field needs.
             DispatchQueue.main.async { searchFocused = true }
@@ -62,7 +64,7 @@ struct ModelPaletteSheet: View {
             // A new filter re-aims at the current model when it survived the
             // narrowing, and at the top row otherwise — never at whatever
             // index the old list happened to be on.
-            selection = ModelPalette.selection(in: matches, current: currentTag)
+            select(ModelPalette.selection(in: matches, current: currentTag))
         }
     }
 
@@ -74,7 +76,7 @@ struct ModelPaletteSheet: View {
                 .foregroundStyle(.secondary)
             TextField("Search models…", text: $query)
                 .textFieldStyle(.plain)
-                .font(.system(size: 17))
+                .font(.app(.title2))
                 .focused($searchFocused)
                 .onSubmit { pickSelected() }
                 .onKeyPress(.upArrow) { moveSelection(-1) }
@@ -90,13 +92,15 @@ struct ModelPaletteSheet: View {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                     ForEach(sections, id: \.self) { section in
                         Section {
+                            // Identity is the row's tag ONLY: an index `.id` here
+                            // makes the lazy stack draw the row it cached for that
+                            // index before the filter changed.
                             ForEach(indexedRows(in: section), id: \.row.id) { entry in
                                 rowView(entry.row, index: entry.index)
-                                    .id(entry.index)
                             }
                         } header: {
-                            Text(L10n.text(section))
-                                .font(.caption.weight(.semibold))
+                            Text(ModelPalette.heading(section, customFolder: downloads.customRoot))
+                                .font(.app(.caption).weight(.semibold))
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 16)
@@ -106,10 +110,10 @@ struct ModelPaletteSheet: View {
                     }
                 }
             }
-            .onChange(of: selection) { _, new in
+            .onChange(of: revealed) { _, tag in
                 // Keyboard movement has to bring its row with it, or ↓ walks
                 // the highlight off the bottom of a scrolled list.
-                if let new { proxy.scrollTo(new, anchor: .center) }
+                if let tag { proxy.scrollTo(tag) }
             }
         }
     }
@@ -122,16 +126,24 @@ struct ModelPaletteSheet: View {
                 // highlight says which one Return would load. Two different
                 // facts, so they are two different marks.
                 Image(systemName: row.tag == currentTag ? "checkmark" : "cpu")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.app(.callout, weight: .medium))
                     .foregroundStyle(row.tag == currentTag ? Color.accentColor : .secondary)
                     .frame(width: 16)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(L10n.text(row.title))
-                        .font(.callout.weight(.medium))
-                        .lineLimit(1)
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        if !row.author.isEmpty {
+                            Text(row.author)
+                                .font(.app(.caption))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Text(L10n.text(row.title))
+                            .font(.app(.callout).weight(.medium))
+                            .lineLimit(1)
+                    }
                     if !row.detail.isEmpty {
                         Text(L10n.text(row.detail))
-                            .font(.caption)
+                            .font(.app(.caption))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -144,6 +156,8 @@ struct ModelPaletteSheet: View {
             .background(selected ? Color.accentColor.opacity(0.18) : Color.clear)
         }
         .buttonStyle(.plain)
+        // The highlight follows the mouse, so Return picks what it points at.
+        .onHover { if $0 { selection = index } }
     }
 
     private var emptyState: some View {
@@ -154,10 +168,11 @@ struct ModelPaletteSheet: View {
             // With nothing to pick, the one useful thing is the way to get a
             // model — the same door the pill's last row opens.
             if rows.isEmpty {
-                Button("Manage Models…") {
+                Button {
                     close()
                     appState.showModels()
-                }
+                } label: { Text("Manage Models…")
+                    .font(.app(.body)) }
             }
             Spacer()
         }
@@ -167,15 +182,16 @@ struct ModelPaletteSheet: View {
     private var footer: some View {
         HStack(spacing: 12) {
             Text("↑↓ move · ↩ switch · esc close")
-                .font(.caption2)
+                .font(.app(.caption2))
                 .foregroundStyle(.tertiary)
             Spacer()
-            Button("Manage Models…") {
+            Button {
                 close()
                 appState.showModels()
-            }
+            } label: { Text("Manage Models…")
+                .font(.app(.body)) }
             .buttonStyle(.plain)
-            .font(.caption)
+            .font(.app(.caption))
             .foregroundStyle(Color.accentColor)
         }
         .padding(.horizontal, 16)
@@ -203,9 +219,15 @@ struct ModelPaletteSheet: View {
     // MARK: - Actions
 
     private func moveSelection(_ delta: Int) -> KeyPress.Result {
-        selection = ModelPalette.move(ModelPalette.clamped(selection, count: matches.count),
-                                      by: delta, count: matches.count)
+        select(ModelPalette.move(ModelPalette.clamped(selection, count: matches.count),
+                                 by: delta, count: matches.count))
         return .handled
+    }
+
+    /// Select a row and scroll it into view.
+    private func select(_ index: Int?) {
+        selection = index
+        revealed = ModelPalette.tag(at: index, in: matches)
     }
 
     private func pickSelected() {

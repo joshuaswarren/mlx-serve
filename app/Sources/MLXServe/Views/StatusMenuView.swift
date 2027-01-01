@@ -145,6 +145,7 @@ struct StatusMenuView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var server: ServerManager
     @EnvironmentObject var downloads: DownloadManager
+    @ObservedObject private var music = MusicTransport.shared
     @State private var showDownloads = false
     /// Slot ids with an unload in flight (the eject button becomes a spinner —
     /// an unload can take seconds while the server drains a running request).
@@ -183,6 +184,8 @@ struct StatusMenuView: View {
             VStack(alignment: .leading, spacing: TrayMetrics.sectionSpacing) {
                 serverSection
 
+                musicSection
+
                 if case .running = server.status {
                     residencySection
                 }
@@ -213,16 +216,16 @@ struct StatusMenuView: View {
     /// App name + version, the single status chip, and Settings.
     private var header: some View {
         HStack(spacing: 8) {
-            Text("MLX Core")
-                .font(.headline)
+            Text("MLX-Serve")
+                .font(.app(.headline))
             Text(L10n.text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
-                .font(.caption)
+                .font(.app(.caption))
                 .foregroundStyle(.tertiary)
             Spacer(minLength: 6)
             TrayStatusChip(status: server.status)
             Button { openSettings() } label: {
                 Image(systemName: "gearshape")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.app(.body, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
@@ -244,14 +247,17 @@ struct StatusMenuView: View {
 
     private var serverSection: some View {
         VStack(alignment: .leading, spacing: TrayMetrics.rowSpacing) {
-            TraySectionHeader(title: "Server")
+            HStack(spacing: 8) {
+                TraySectionHeader(title: "Server").fixedSize()
+                Spacer(minLength: 0)
+            }
             TrayCard {
                 if hasNoUsableModels {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("No models yet")
-                            .font(.subheadline.weight(.medium))
+                            .font(.app(.subheadline).weight(.medium))
                         Text("Download a model below to start chatting.")
-                            .font(.caption)
+                            .font(.app(.caption))
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -263,16 +269,15 @@ struct StatusMenuView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
-                        .disabled(appState.selectedModelPath.isEmpty || server.lanChatModelId != nil || appState.useAppleModel)
+                        .disabled(appState.selectedModelPath.isEmpty || server.lanChatModelId != nil)
                         .help("Model Settings for the selected model (context, KV cache, MTP)")
                     }
                     serverControls
-                    serverFooterRow
 
                     // Show error details
                     if case .error = server.status, !server.lastError.isEmpty {
                         Text(L10n.text(server.lastError))
-                            .font(.caption2)
+                            .font(.app(.caption2))
                             .foregroundStyle(.red)
                             .lineLimit(4)
                             .textSelection(.enabled)
@@ -289,89 +294,54 @@ struct StatusMenuView: View {
     /// media/drafter downloads has a non-empty `localModels` but nothing the
     /// picker can actually offer, which used to render a broken empty dropdown
     /// instead of the "No models yet" message.
-    private var modelPicker: some View {
-        let pickable = appState.localModels.filter { $0.isChatPickable }
-        return Picker("Model", selection: trayModelSelection) {
-            // macOS .menu Pickers key the checkmark by item TITLE — two
-            // same-named rows (one GGUF, one MLX) both rendered selected.
-            // Suffix duplicated names with the engine tag so titles stay unique.
-            let dupNames = LocalModel.duplicateNames(in: pickable)
-            let mlxServe = pickable.filter { $0.source == .mlxServe }
-            let lmStudio = pickable.filter { $0.source == .lmStudio }
-            let huggingFace = pickable.filter { $0.source == .huggingFace }
-            let mtplx = pickable.filter { $0.source == .mtplx }
-            let osaurus = pickable.filter { $0.source == .osaurus }
-            let custom = pickable.filter { $0.source == .custom }
-            if !mlxServe.isEmpty {
-                Section("MLX-Serve Models") {
-                    ForEach(mlxServe) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).tag(model.path)
+    @ViewBuilder
+    private func localModelSection(_ title: String, models: [LocalModel], dupNames: Set<String>) -> some View {
+        if !models.isEmpty {
+            Section(L10n.text(title)) {
+                ForEach(models) { model in
+                    let label = modelPickerLabel(model, dupNames: dupNames)
+                    Text(L10n.text(label)).font(.app(.body)).tag(model.path)
+                    if let variant = model.glpVariant(in: server.allModels) {
+                        Text(verbatim: label + "+glp").font(.app(.body)).tag(variant.tag)
                     }
-                }
-            }
-            if !lmStudio.isEmpty {
-                Section(L10n.text(LocalModelSource.lmStudio.sectionTitle)) {
-                    ForEach(lmStudio) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).tag(model.path)
-                    }
-                }
-            }
-            if !mtplx.isEmpty {
-                Section(L10n.text(LocalModelSource.mtplx.sectionTitle)) {
-                    ForEach(mtplx) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).tag(model.path)
-                    }
-                }
-            }
-            if !osaurus.isEmpty {
-                Section(L10n.text(LocalModelSource.osaurus.sectionTitle)) {
-                    ForEach(osaurus) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).tag(model.path)
-                    }
-                }
-            }
-            if !huggingFace.isEmpty {
-                Section("Hugging Face Cache") {
-                    ForEach(huggingFace) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).tag(model.path)
-                    }
-                }
-            }
-            if !custom.isEmpty {
-                Section("Custom Folder") {
-                    ForEach(custom) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).tag(model.path)
-                    }
-                }
-            }
-            // Chat models other Macs share on this network (server running with
-            // LAN discovery on). Tags are "lan:"-prefixed so they can't collide
-            // with paths.
-            let lanChat = server.lanModels(capability: "chat")
-            let network = lanChat.filter { $0.provider == nil }
-            let providers = lanChat.filter { $0.provider != nil }
-            if !network.isEmpty {
-                Section(L10n.text(ModelPalette.networkSection)) {
-                    ForEach(network, id: \.name) { m in
-                        Text(L10n.text(m.lanDisplayName)).tag("lan:" + m.name)
-                    }
-                }
-            }
-            if !providers.isEmpty {
-                Section(L10n.text(ModelPalette.providersSection)) {
-                    ForEach(providers, id: \.name) { m in
-                        Text(L10n.text(m.lanDisplayName)).tag("lan:" + m.name)
-                    }
-                }
-            }
-            if case .available = AppleFoundationChat.availability {
-                Section(L10n.text(ModelPalette.onDeviceSection)) {
-                    Text(L10n.text(AppleFoundationChat.displayName)).tag(ChatModelSelection.appleTag)
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func lanModelSection(_ title: String, models: [ModelInfo]) -> some View {
+        if !models.isEmpty {
+            Section(L10n.text(title)) {
+                ForEach(models, id: \.name) { m in
+                    Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:\(m.name)")
+                }
+            }
+        }
+    }
+
+    private var modelPicker: some View {
+        let pickable = appState.localModels.filter { $0.isChatPickable }
+        // macOS .menu Pickers key the checkmark by item TITLE — two
+        // same-named rows (one GGUF, one MLX) both rendered selected.
+        // Suffix duplicated names with the engine tag so titles stay unique.
+        let dupNames = LocalModel.duplicateNames(in: pickable)
+        let lanChat = server.lanModels(capability: "chat")
+        return Picker("Model", selection: trayModelSelection) {
+            localModelSection("MLX-Serve Models", models: pickable.filter { $0.source == .mlxServe }, dupNames: dupNames)
+            localModelSection(LocalModelSource.lmStudio.sectionTitle, models: pickable.filter { $0.source == .lmStudio }, dupNames: dupNames)
+            localModelSection(LocalModelSource.mtplx.sectionTitle, models: pickable.filter { $0.source == .mtplx }, dupNames: dupNames)
+            localModelSection(LocalModelSource.osaurus.sectionTitle, models: pickable.filter { $0.source == .osaurus }, dupNames: dupNames)
+            localModelSection("Hugging Face Cache", models: pickable.filter { $0.source == .huggingFace }, dupNames: dupNames)
+            localModelSection("Custom Folder", models: pickable.filter { $0.source == .custom }, dupNames: dupNames)
+            // Chat models other Macs share on this network (server running with
+            // LAN discovery on). Tags are "lan:"-prefixed so they can't collide
+            // with paths.
+            lanModelSection(ModelPalette.networkSection, models: lanChat.filter { $0.provider == nil })
+            lanModelSection(ModelPalette.providersSection, models: lanChat.filter { $0.provider != nil })
+        }
         .labelsHidden()
-        .pickerStyle(.menu)
+        .pickerStyle(.menu).font(.app(.body))
     }
 
     /// The one state-driven action, plus the log window.
@@ -383,17 +353,20 @@ struct StatusMenuView: View {
                 loadModelAtStart: appState.loadModelAtStart,
                 selectedModelPath: appState.selectedModelPath),
             isLoadingModel: appState.loadingModelPath != nil)
-        return HStack(spacing: 6) {
-            serverPrimaryButton(control)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                serverPrimaryButton(control)
 
-            Button {
-                openServerLog()
-            } label: {
-                Image(systemName: "macwindow.on.rectangle")
+                Button {
+                    openServerLog()
+                } label: {
+                    Image(systemName: "macwindow.on.rectangle")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .help("Open Server Log in a separate window (easier copy/paste)")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .help("Open Server Log in a separate window (easier copy/paste)")
+            ModelLoadProgressRow()
         }
     }
 
@@ -413,13 +386,13 @@ struct StatusMenuView: View {
                 } else if let systemImageName = control.systemImageName {
                     Image(systemName: systemImageName)
                 }
-                Text(L10n.text(control.title))
+                Text(L10n.text(control.title)).font(.app(.body))
             }
             .frame(maxWidth: .infinity)
         }
         .tint(control.tint.color)
         .controlSize(.regular)
-        .help(control.help)
+        .help(L10n.text(control.help))
 
         if control.isProminent {
             button.buttonStyle(.borderedProminent)
@@ -428,24 +401,53 @@ struct StatusMenuView: View {
         }
     }
 
-    private var serverFooterRow: some View {
-        HStack {
-            Toggle("Start server with the app", isOn: $appState.autoStartServer)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .help("Start the server when the app launches. Whether that start preloads a model is \"Preload the model when the server starts\" in Settings ▸ Server.")
-            Spacer()
-            // Which embedded engine the selected model routes to (MLX
-            // safetensors, llama.cpp GGUF, or ds4 GGUF).
-            if let engine = appState.localModels
-                .first(where: { $0.path == appState.selectedModelPath })?.engine
-            {
-                Text(L10n.text(engine.displayName))
-                    .help("Engine the selected model runs on")
+    /// The engine the resident chat model runs on, as the SERVER reports it;
+    /// before a load, the file-type guess for the selected model.
+    // MARK: - Music
+
+    /// The Music tab's track while it plays, pauses or a station is on air.
+    @ViewBuilder private var musicSection: some View {
+        if let track = music.track {
+            VStack(alignment: .leading, spacing: TrayMetrics.rowSpacing) {
+                TraySectionHeader(title: track.radioOn ? "AI Radio" : "Now Playing")
+                TrayCard {
+                    HStack(spacing: 8) {
+                        Button {
+                            UserDefaults.standard.set(AudioGenView.Tab.music.rawValue, forKey: "audioGenTab")
+                            openAudioGen()
+                        } label: {
+                            Text(verbatim: track.title)
+                                .font(.app(.body))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open the Music tab")
+                        transportButton("backward.fill", .previous, track,
+                                        help: track.radioOn ? "AI Radio picks the next track" : "Previous track")
+                        transportButton(track.playing ? "pause.fill" : "play.fill", .playPause, track,
+                                        help: track.playing ? "Pause" : "Play")
+                        transportButton("forward.fill", .next, track, help: "Next track")
+                    }
+                }
             }
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
+    }
+
+    /// A locked key stays drawn, dimmed, so its tooltip can say why.
+    private func transportButton(_ icon: String, _ key: DeckKey, _ track: MusicTransport.Track, help: String) -> some View {
+        let locked = key.isLocked(radioOn: track.radioOn)
+        return Button { music.press(key) } label: {
+            Image(systemName: icon)
+                .font(.app(.body))
+                .foregroundStyle(locked ? HierarchicalShapeStyle.tertiary : .primary)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(L10n.text(help))
     }
 
     // MARK: - What's resident, and what it costs
@@ -462,14 +464,16 @@ struct StatusMenuView: View {
             TraySectionHeader(title: "In Memory",
                               detail: loadedModels.count > 1 ? L10n.format("%lld models", loadedModels.count) : nil)
             TrayCard {
-                if loadedModels.isEmpty {
+                let helping = ClusterWorker.part(of: appState.clusterWorker.state) != nil
+                if loadedModels.isEmpty && !helping {
                     Text("None loaded — models load on demand")
-                        .font(.caption)
+                        .font(.app(.caption))
                         .foregroundStyle(.secondary)
                 }
                 ForEach(loadedModels, id: \.name) { info in
                     modelSlotRow(info)
                 }
+                WorkerPartRow(worker: appState.clusterWorker)
 
                 if let mem = server.memoryInfo {
                     if !loadedModels.isEmpty {
@@ -477,39 +481,19 @@ struct StatusMenuView: View {
                     }
                     // Shared meter — the same bar the Recommended pane and
                     // welcome screen show.
+                    // A Thunderbolt worker's part lives in its own process, beside the server's.
                     MemoryMeter(
-                        gpuBytes: mem.activeBytes,
+                        gpuBytes: mem.activeBytes + appState.clusterWorker.residentBytes,
                         gpuLabel: mem.gpuMemoryLabel,
                         availableBytes: mem.availableBytes,
-                        totalBytes: Int64(ProcessInfo.processInfo.physicalMemory)
+                        totalBytes: Int64(ProcessInfo.processInfo.physicalMemory),
+                        gpuLimitBytes: mem.gpuLimitBytes,
+                        breakdown: mem.gpuBreakdown
                     )
                 }
-                if let t = server.throughput {
-                    TrayRowSeparator()
-                    throughputRows(t)
-                }
+                TrayThroughputRows(usage: server.usage)
             }
         }
-    }
-
-    /// Serving throughput, from `/metrics.json` (present only when the server
-    /// was launched with --metrics). "now" is the gauge delta between the last
-    /// two polls; the averages are whole-session.
-    @ViewBuilder private func throughputRows(_ t: ThroughputSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            statRow("Tokens generated", ThroughputSnapshot.formatTokens(t.displayedTokens))
-            statRow("Decode", L10n.format("%@ now · %@ avg tok/s", ThroughputSnapshot.formatTPS(server.decodeTPSNow), ThroughputSnapshot.formatTPS(t.avgDecodeTPS)))
-            statRow("Prefill", L10n.format("%@ now · %@ avg tok/s", ThroughputSnapshot.formatTPS(server.prefillTPSNow), ThroughputSnapshot.formatTPS(t.avgPrefillTPS)))
-        }
-    }
-
-    @ViewBuilder private func statRow(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(L10n.text(label)).foregroundStyle(.secondary)
-            Spacer()
-            Text(value).monospacedDigit()
-        }
-        .font(.caption2)
     }
 
     // MARK: - Media generation
@@ -539,14 +523,8 @@ struct StatusMenuView: View {
     private var utilitiesSection: some View {
         TrayCard {
             if case .running = server.status {
-                // The Metrics button rides the header row — shown only when the
-                // server was launched with --metrics (opt-in; see
-                // ServerOptions.enableMetrics). The panel is hosted on the index
-                // page, so it opens root `/`.
-                EndpointsSection(
-                    baseURL: server.baseURL,
-                    showsMetricsButton: appState.serverOptions.enableMetrics
-                )
+                // The Web UI button rides the header row; the console at `/` works with or without metrics.
+                EndpointsSection(baseURL: server.baseURL)
                 TrayRowSeparator()
             }
 
@@ -581,14 +559,16 @@ struct StatusMenuView: View {
             // Spotlight-style ⌃Space prompt panel, summonable from any app
             // while MLX Core runs in the tray.
             QuickLauncherTrayRow()
+
+            TrayRowSeparator()
+
+            TranscriptTrayRow()
         }
     }
 
     // MARK: - Footer
 
-    /// Chat, Benchmark, Claude Code & Quit — the panel's exits, on their own bar so
-    /// they read as chrome rather than as one more section. Same tiles as the
-    /// Media Generation row: one shape for everything you can open from here.
+    /// The footer shares the Media Generation tiles for Chat, Benchmark, Code and Quit.
     private var footer: some View {
         VStack(spacing: 0) {
             Divider()
@@ -608,11 +588,7 @@ struct StatusMenuView: View {
                 // the one-click launcher.
                 if BuildFeatures.current.cliLauncher {
                     CLILauncherButton(
-                        baseURL: server.baseURL,
-                        servedModelId: server.chatModelId ?? "mlx-serve",
-                        serverContextLength: server.chatModelInfo?.contextLength,
-                        models: server.allModels,
-                        isEnabled: server.status == .running,
+                        serverRunning: server.status == .running,
                         openSandboxAgent: { appState.startTerminal(agentId: $0) },
                         openHostCLI: { appState.startTerminal(hostCLI: $0) }
                     )
@@ -620,7 +596,7 @@ struct StatusMenuView: View {
                     CLISetupInstructionsButton(
                         baseURL: server.baseURL,
                         servedModelId: server.chatModelId ?? "mlx-serve",
-                        serverContextLength: server.chatModelInfo?.contextLength,
+                        serverBudget: server.chatModelInfo?.agentBudget,
                         isEnabled: server.status == .running
                     )
                 }
@@ -628,7 +604,7 @@ struct StatusMenuView: View {
                 // Named and red: the bare power glyph read as "stop the
                 // server", which is the control directly above it.
                 TrayTile(icon: "power", title: "Quit",
-                         help: "Quit MLX Core — stops the server and closes the app",
+                         help: "Quit MLX-Serve — stops the server and closes the app",
                          tint: .red) {
                     server.stop()
                     NSApplication.shared.terminate(nil)
@@ -660,21 +636,13 @@ struct StatusMenuView: View {
     /// LAN selection.
     private var trayModelSelection: Binding<String> {
         Binding(
-            get: { ChatModelSelection.tag(localPath: appState.selectedModelPath,
-                                          lanChatModelId: server.lanChatModelId,
-                                          apple: appState.useAppleModel) },
+            get: { appState.chatModelTag },
             // Applying a pick is `AppState.applyChatModelPick` — one method,
             // shared with the chat window's pill and the ⌘L palette.
             set: { picked in appState.applyChatModelPick(picked) }
         )
     }
 
-    /// Append a "+ assist" suffix to every model row that *could* use the
-    /// assistant drafter — i.e. drafter is currently enabled overall AND a
-    /// matching `gemma-4-*-it-assistant-bf16` checkpoint is on disk for this
-    /// row. Lets the user see at a glance which models keep the speedup if
-    /// they switch (auto-sync swaps `drafterPath` to the matching one on
-    /// model change). When drafter is off, no badges anywhere.
     private func modelPickerLabel(_ model: LocalModel, dupNames: Set<String>) -> String {
         // `displayLabel`, not `name`: a GGUF repo ships several quants and each
         // is its own row here, so the row has to say WHICH quant it loads
@@ -683,88 +651,114 @@ struct StatusMenuView: View {
         if dupNames.contains(label) {
             label += " · \(model.engine.shortLabel)"
         }
-        guard !appState.serverOptions.drafterPath.isEmpty,
-              downloads.recommendedDrafterFromPath(model.path) != nil else {
-            return label
-        }
-        return "\(label) + assist"
+        return label
     }
 
-    /// One resident-model slot: modality icon, name, badges (chat quant /
-    /// spec-decode), resident size, and an eject button that unloads it.
+    /// One resident-model slot: modality icon, the whole name, copy and eject buttons; beneath it
+    /// the badges (quant, engine, KV, spec-decode) and the resident size.
     @ViewBuilder
     private func modelSlotRow(_ info: ModelInfo) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: info.slotKind.icon)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
-                .help(info.slotKind.label)
-            Text(info.name)
-                .font(.caption.monospaced())
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(info.slotKind == .chat
-                      ? "\(info.slotKind.label) — \(info.layers) layers, \(info.hiddenSize)-dim"
-                      : info.slotKind.label)
-            if info.quantBits > 0 {
-                Text("\(info.quantBits)-bit")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(.quaternary)
-                    .clipShape(Capsule())
-            }
-            // Speculative-decoding speedup badge (MTP / drafter).
-            if let badge = info.specDecodeBadge {
-                Text(L10n.text(badge))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.green)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Color.green.opacity(0.15))
-                    .clipShape(Capsule())
-                    .help(info.mtpLoaded
-                          ? "Native multi-token-prediction head loaded — faster decode via speculative decoding"
-                          : "Assistant drafter loaded — faster decode via speculative decoding")
-            }
-            Spacer()
-            if info.bytesResident > 0 {
-                Text(MemoryInfo.format(Int64(clamping: info.bytesResident)))
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
-            }
-            // Copy the model's full name/id to the clipboard (paste into a curl,
-            // a config file, etc.) — the row truncates it, so copy is the only
-            // way to get the whole string.
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(info.name, forType: .string)
-                copiedModelName = info.name
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    if copiedModelName == info.name { copiedModelName = nil }
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: info.slotKind.icon)
+                    .font(.app(.caption))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+                    .help(L10n.text(info.slotKind.label))
+                Text(info.name)
+                    .font(.app(.caption).monospaced())
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(info.slotKind == .chat
+                          ? L10n.format("%@ — %lld layers, %lld-dim",
+                                        L10n.text(info.slotKind.label), Int64(info.layers), Int64(info.hiddenSize))
+                          : L10n.text(info.slotKind.label))
+                let paired = server.cluster.map { $0.joined && $0.serves(info.name) } ?? false
+                if paired {
+                    ThunderboltBadge()
+                        .help(L10n.text("Runs across the two Macs of a Thunderbolt pair; unloading it frees it on both."))
                 }
-            } label: {
-                Image(systemName: copiedModelName == info.name ? "checkmark" : "doc.on.doc")
-                    .font(.caption2)
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(copiedModelName == info.name ? .green : .secondary)
-            .help("Copy model name")
-            if unloadingIds.contains(info.name) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .help("Unloading — waits for any running request to finish")
-            } else {
+                Spacer(minLength: 4)
+                // Copy the model's full name/id to the clipboard (paste into a curl,
+                // a config file, etc.).
                 Button {
-                    unloadSlot(info.name)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(info.name, forType: .string)
+                    copiedModelName = info.name
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        if copiedModelName == info.name { copiedModelName = nil }
+                    }
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.caption)
+                    Image(systemName: copiedModelName == info.name ? "checkmark" : "doc.on.doc")
+                        .font(.app(.caption2))
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
-                .help("Unload from memory (the model reloads on its next use)")
+                .foregroundStyle(copiedModelName == info.name ? .green : .secondary)
+                .help("Copy model name")
+                if unloadingIds.contains(info.name) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .help("Unloading — waits for any running request to finish")
+                } else {
+                    Button {
+                        unloadSlot(info.name)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.app(.caption))
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Unload from memory (the model reloads on its next use)")
+                }
+            }
+            HStack(spacing: 6) {
+                Spacer()
+                if info.quantBits > 0 {
+                    Text("\(info.quantBits)-bit")
+                        .font(.app(.caption2).weight(.semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(.quaternary)
+                        .clipShape(Capsule())
+                }
+                let ane = info.engineBadge == "ANE"
+                Text(verbatim: info.engineBadge)
+                    .font(.app(.caption2).weight(.semibold))
+                    .foregroundStyle(ane ? Color.purple : Color.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(ane ? Color.purple.opacity(0.15) : Color.secondary.opacity(0.15))
+                    .clipShape(Capsule())
+                    .help("Engine serving this model")
+                if let kv = info.kvBadge {
+                    Text(kv)
+                        .font(.app(.caption2).weight(.semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(.quaternary)
+                        .clipShape(Capsule())
+                        .help("KV cache stored at \(kv.dropFirst(2))-bit")
+                }
+                // Speculative-decoding speedup badge (DFlash family / MTP / drafter).
+                if let badge = info.specDecodeBadge {
+                    Text(L10n.text(badge))
+                        .font(.app(.caption2).weight(.semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.green.opacity(0.15))
+                        .clipShape(Capsule())
+                        .help(badge == "+MTP"
+                              ? L10n.text("Native multi-token-prediction head loaded — faster decode via speculative decoding")
+                              : L10n.format("%@ loaded — faster decode via speculative decoding",
+                                            info.drafterStone?.label ?? L10n.text("Assistant drafter")))
+                }
+                if info.bytesResident > 0 {
+                    Text(MemoryInfo.format(Int64(clamping: info.bytesResident)))
+                        .font(.app(.caption2).monospaced())
+                        .foregroundStyle(.tertiary)
+                }
             }
         }
     }
@@ -798,17 +792,17 @@ struct UpdateTrayRow: View {
                     Image(systemName: "sparkles")
                         .foregroundStyle(.blue)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("MLX Core v\(update.version) is available")
-                            .font(.subheadline.weight(.medium))
+                        Text("MLX-Serve v\(update.version) is available")
+                            .font(.app(.subheadline).weight(.medium))
                         if case .failed(let message) = updates.phase {
                             Text(message)
-                                .font(.caption2)
+                                .font(.app(.caption2))
                                 .foregroundStyle(.red)
                                 .lineLimit(3)
                                 .textSelection(.enabled)
                         } else if let page = update.releasePageURL {
                             Link("Release notes", destination: page)
-                                .font(.caption2)
+                                .font(.app(.caption2))
                         }
                     }
                     Spacer()
@@ -817,9 +811,10 @@ struct UpdateTrayRow: View {
                         ProgressView()
                             .controlSize(.small)
                     default:
-                        Button("Update") {
+                        Button {
                             Task { await updates.downloadAndInstall() }
-                        }
+                        } label: { Text("Update")
+                            .font(.app(.body)) }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .help("Download v\(update.version), install, and relaunch")
@@ -831,7 +826,7 @@ struct UpdateTrayRow: View {
                 }
                 if case .installing = updates.phase {
                     Text("Installing — the app will relaunch")
-                        .font(.caption2)
+                        .font(.app(.caption2))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -887,7 +882,7 @@ struct ServerControlButtonPresentation: Equatable {
             systemImageName = nil
             showsProgress = true
             tint = .loading
-            help = "Loading model. Click to stop the server."
+            help = L10n.text("Loading model. Click to stop the server.")
             isProminent = true
             return
         }
@@ -897,23 +892,23 @@ struct ServerControlButtonPresentation: Equatable {
             systemImageName = nil
             showsProgress = true
             tint = .loading
-            help = loadsModel ? "Loading model. Click to stop." : "Starting the server. Click to stop."
+            help = L10n.text(loadsModel ? "Loading model. Click to stop." : "Starting the server. Click to stop.")
             isProminent = true
         case .running:
             title = "Stop Server"
             systemImageName = "stop.fill"
             showsProgress = false
             tint = .red
-            help = "Stop the running server."
+            help = L10n.text("Stop the running server.")
             isProminent = false
         case .stopped, .error:
             title = "Start Server"
             systemImageName = "play.fill"
             showsProgress = false
             tint = .accent
-            help = loadsModel
+            help = L10n.text(loadsModel
                 ? "Start the server and load the selected model."
-                : "Start the server with no model resident — it loads one on demand at your first message. Settings ▸ Server ▸ \"Preload the model when the server starts\" changes this."
+                : "Start the server with no model resident — it loads one on demand at your first message. Settings ▸ Server ▸ \"Preload the model when the server starts\" changes this.")
             isProminent = true
         }
     }
@@ -948,10 +943,6 @@ struct StatusDot: View {
 
 struct EndpointsSection: View {
     let baseURL: String
-    /// Puts a "Metrics" button on the header row (the Browse-on-Download-
-    /// Models pattern). Callers gate it on `ServerOptions.enableMetrics` —
-    /// the panel only exists when the server got `--metrics`.
-    var showsMetricsButton: Bool = false
     @State private var copiedEndpoint: String?
     @State private var isExpanded = false
 
@@ -986,12 +977,10 @@ struct EndpointsSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             TrayDisclosureHeader(title: "Endpoints", isExpanded: $isExpanded) {
-                if showsMetricsButton {
-                    TrayAccessoryButton(title: "Metrics", icon: "chart.bar.xaxis",
-                                        help: "Open the live metrics panel in your browser") {
-                        if let root = Self.rootURL(baseURL) {
-                            NSWorkspace.shared.open(root)
-                        }
+                TrayAccessoryButton(title: "Web UI", icon: "safari",
+                                    help: "Open the web UI in your browser") {
+                    if let root = Self.rootURL(baseURL) {
+                        NSWorkspace.shared.open(root)
                     }
                 }
             }
@@ -1011,17 +1000,17 @@ struct EndpointsSection: View {
                 } label: {
                     HStack(spacing: 4) {
                         Text("GET")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .font(.app(.caption2, weight: .bold, design: .monospaced))
                             .foregroundStyle(.green)
                             .frame(width: 30, alignment: .leading)
                         Text(L10n.text(baseURL + "/"))
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.app(.caption2, design: .monospaced))
                             .foregroundStyle(.blue)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer()
                         Image(systemName: "arrow.up.right.square")
-                            .font(.caption2)
+                            .font(.app(.caption2))
                             .foregroundStyle(.secondary)
                     }
                     .contentShape(Rectangle())
@@ -1044,11 +1033,11 @@ struct EndpointsSection: View {
                          copyKey: String, copyString: String) -> some View {
         HStack(spacing: 4) {
             Text(L10n.text(method))
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .font(.app(.caption2, weight: .bold, design: .monospaced))
                 .foregroundStyle(method == "GET" ? .green : .blue)
                 .frame(width: 30, alignment: .leading)
             Text(L10n.text(display))
-                .font(.system(size: 10, design: .monospaced))
+                .font(.app(.caption2, design: .monospaced))
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer()
@@ -1061,56 +1050,13 @@ struct EndpointsSection: View {
                 }
             } label: {
                 Image(systemName: copiedEndpoint == copyKey ? "checkmark" : "doc.on.doc")
-                    .font(.caption2)
+                    .font(.app(.caption2))
             }
             .buttonStyle(.plain)
             .foregroundStyle(copiedEndpoint == copyKey ? .green : .secondary)
         }
         .padding(.vertical, 1)
     }
-}
-
-/// Show folder picker and launch Claude Code in the selected directory.
-/// `@MainActor` because a modal panel can only run on the main thread — it was
-/// already relying on that implicitly; presenting it through `AppActivation`
-/// (which touches `NSApp`) just makes the requirement explicit.
-@MainActor
-func launchClaudeCodeWithPicker(baseURL: String, serverContextLength: Int? = nil) {
-    let panel = OpenPanel.make()
-    panel.canChooseDirectories = true
-    panel.canChooseFiles = false
-    panel.allowsMultipleSelection = false
-    panel.canCreateDirectories = true
-    panel.prompt = "Open"
-    panel.message = "Select or create a working directory"
-    let defaultWS = NSString(string: "~/.mlx-serve/workspace").expandingTildeInPath
-    try? FileManager.default.createDirectory(atPath: defaultWS, withIntermediateDirectories: true)
-    panel.directoryURL = URL(fileURLWithPath: defaultWS)
-    guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
-    launchClaudeCode(baseURL: baseURL, workingDirectory: url.path,
-                     serverContextLength: serverContextLength)
-}
-
-/// Launch Claude Code CLI configured to use the local mlx-serve server.
-/// Shares `AgentConfigs.claudeCodeExports` with the CLI-launcher dropdown — the
-/// env block must not drift between the two entry points.
-func launchClaudeCode(baseURL: String, workingDirectory: String? = nil,
-                      serverContextLength: Int? = nil) {
-    let model = "mlx-serve"
-    let cdLine = workingDirectory.map { "cd '\($0)'" } ?? ""
-    let budget = AgentBudget.forServerContext(serverContextLength)
-    warnIfSmallContext(agentId: "claude", context: budget.context)
-    let scriptContent = """
-    #!/bin/zsh -l
-    \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget))
-    \(cdLine)
-    claude --model \(model)
-    """
-
-    let path = NSTemporaryDirectory() + "mlx-claude-code.command"
-    try? scriptContent.write(toFile: path, atomically: true, encoding: .utf8)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
-    NSWorkspace.shared.open(URL(fileURLWithPath: path))
 }
 
 /// Full-window terminal-style view of the live server stderr buffer.
@@ -1151,21 +1097,21 @@ struct ServerLogWindowView: View {
         HStack(spacing: 10) {
             StatusDot(status: server.status)
             Text(L10n.text(statusLabel))
-                .font(.caption.weight(.medium))
+                .font(.app(.caption).weight(.medium))
                 .foregroundStyle(.secondary)
-            Text("·")
+            Text("·").font(.app(.body))
                 .foregroundStyle(.tertiary)
             // Byte counter from the poller mirror — same data the body
             // shows, so the number matches what's on screen rather than
             // racing with the live buffer.
             Text("\(poller.characterCount) bytes")
-                .font(.caption.monospacedDigit())
+                .font(.app(.caption).monospacedDigit())
                 .foregroundStyle(.secondary)
 
             Spacer()
 
             Toggle(isOn: $autoScroll) {
-                Label("Auto-scroll", systemImage: "arrow.down.to.line")
+                Label("Auto-scroll", systemImage: "arrow.down.to.line").font(.app(.body))
             }
             .toggleStyle(.button)
             .controlSize(.small)
@@ -1177,7 +1123,7 @@ struct ServerLogWindowView: View {
                 copyLog()
             } label: {
                 Label(L10n.text(copied ? "Copied" : "Copy"),
-                      systemImage: copied ? "checkmark" : "doc.on.doc")
+                      systemImage: copied ? "checkmark" : "doc.on.doc").font(.app(.body))
             }
             .controlSize(.small)
             .help("Copy the entire log to the clipboard")
@@ -1185,7 +1131,7 @@ struct ServerLogWindowView: View {
             Button {
                 saveLog()
             } label: {
-                Label("Save…", systemImage: "square.and.arrow.down")
+                Label("Save…", systemImage: "square.and.arrow.down").font(.app(.body))
             }
             .controlSize(.small)
             .help("Save the log to a .log file")
@@ -1193,7 +1139,7 @@ struct ServerLogWindowView: View {
             Button(role: .destructive) {
                 server.clearServerLog()
             } label: {
-                Label("Clear", systemImage: "trash")
+                Label("Clear", systemImage: "trash").font(.app(.body))
             }
             .controlSize(.small)
             .help("Clear the in-memory log buffer (does not affect the running server)")
@@ -1216,7 +1162,7 @@ struct ServerLogWindowView: View {
             // only when the log transitions to/from empty.
             if poller.text.isEmpty {
                 Text("(server has produced no output yet)")
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.app(.callout, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .padding(12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
@@ -1268,7 +1214,7 @@ struct TerminalLogTextView: NSViewRepresentable {
     let text: String
     let autoScroll: Bool
 
-    private static let textFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    static var textFont: NSFont { AppType.monospaced(.callout) }
     private static let textColor = NSColor(red: 0.86, green: 0.95, blue: 0.88, alpha: 1.0)
     private static let bg = NSColor.black
 
@@ -1350,3 +1296,77 @@ struct TerminalLogTextView: NSViewRepresentable {
     }
 }
 
+/// "Thunderbolt" on a model the two Macs of a pair run together.
+struct ThunderboltBadge: View {
+    var body: some View {
+        Label("Thunderbolt", systemImage: "bolt.fill")
+            .font(.app(.caption2))
+            .labelStyle(.titleAndIcon)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .foregroundStyle(Color.accentColor)
+            .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+            .fixedSize()
+            .help(L10n.text("Runs across the two Macs of a Thunderbolt pair."))
+    }
+}
+
+/// The part of a pair's model this Mac holds for the Mac that leads, while it helps one.
+private struct WorkerPartRow: View {
+    @ObservedObject var worker: ClusterWorker
+
+    var body: some View {
+        if let part = ClusterWorker.part(of: worker.state) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "bolt.horizontal")
+                        .font(.app(.caption))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16)
+                    Text(verbatim: part.model)
+                        .font(.app(.caption).monospaced())
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    ThunderboltBadge()
+                    Spacer(minLength: 4)
+                    if worker.residentBytes > 0 {
+                        Text(verbatim: MemoryInfo.format(worker.residentBytes)).font(.app(.caption2)).foregroundStyle(.secondary)
+                    }
+                    if !part.ready { ProgressView().controlSize(.mini) }
+                }
+                Text(part.detail.isEmpty
+                     ? L10n.text("This Mac's part, for the Mac that leads")
+                     : L10n.format("This Mac's part (%@), for the Mac that leads", part.detail))
+                    .font(.app(.caption2))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 22)
+            }
+        }
+    }
+}
+
+/// Serving throughput, from the usage tracker the chat window's strip reads, so the two show the same figures. "now" is
+/// the gauge delta between its last two looks; the averages are whole-session.
+private struct TrayThroughputRows: View {
+    @ObservedObject var usage: UsageTracker
+
+    var body: some View {
+        if let t = usage.live {
+            TrayRowSeparator()
+            VStack(alignment: .leading, spacing: 2) {
+                statRow("Tokens generated", ThroughputSnapshot.formatTokens(t.displayedTokens))
+                statRow("Decode", L10n.format("%@ now · %@ avg tok/s", ThroughputSnapshot.formatTPS(usage.decodeTPS), ThroughputSnapshot.formatTPS(t.avgDecodeTPS)))
+                statRow("Prefill", L10n.format("%@ now · %@ avg tok/s", ThroughputSnapshot.formatTPS(usage.prefillTPS), ThroughputSnapshot.formatTPS(t.avgPrefillTPS)))
+            }
+        }
+    }
+
+    @ViewBuilder private func statRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(L10n.text(label)).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).monospacedDigit()
+        }
+        .font(.app(.caption2))
+    }
+}

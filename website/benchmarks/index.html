@@ -71,6 +71,7 @@
     tr:last-child td { border-bottom: 0; }
     .num { text-align: right; font-variant-numeric: tabular-nums; }
     .model-cell { white-space: normal; min-width: 220px; word-break: break-word; }
+    .model-cell a { color: inherit; text-decoration: underline dotted; text-underline-offset: 2px; }
 
     .badge {
       display: inline-block; font-size: 11px; font-weight: 600;
@@ -99,8 +100,8 @@
 
   <nav>
     <a href="../" class="nav-logo">
-      <img src="../appiconb.png" alt="MLX Core" class="nav-logo-img">
-      <span>mlx-serve</span>
+      <img src="../appiconb.png" alt="MLX-Serve" class="nav-logo-img">
+      <span>MLX-Serve</span>
       <span class="nav-ver"></span>
     </a>
     <input type="checkbox" id="nav-toggle" class="nav-toggle-input">
@@ -112,6 +113,7 @@
           <li><a href="../#performance">Performance</a></li>
           <li><a href="../#features">Features</a></li>
           <li><a href="../#faq">FAQ</a></li>
+          <li><a href="../blog/">Blog</a></li>
         </ul>
       </li>
       <li class="nav-sub hide-mobile">
@@ -137,7 +139,7 @@
       <li><a href="../llm-tier-list/" class="hide-mobile">Tier list</a></li>
       <li><a href="./" class="hide-mobile nav-current">Benchmarks</a></li>
       <li><a href="https://github.com/ddalcu/mlx-serve" class="nav-github" target="_blank" rel="noopener" aria-label="GitHub"><svg viewBox="0 0 16 16"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a></li>
-      <li><a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLXCore.dmg" class="nav-dl nav-dl-desktop">Download</a></li>
+      <li><a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg" class="nav-dl nav-dl-desktop">Download</a></li>
       <li><a href="https://apps.apple.com/us/app/mlx-chat-local-ai/id6787603518" class="nav-appstore" target="_blank" rel="noopener"><img src="../assets/appstore.svg" alt="Download on the App Store" width="120" height="40"></a></li>
     </ul>
     <label for="nav-toggle" class="nav-burger" aria-label="Menu"><span></span><span></span><span></span></label>
@@ -148,7 +150,7 @@
   <div class="intro">
     <h1>Community Benchmarks</h1>
     <p>Tokens per second measured by the people running the models, not by us. Pick your chip to see what to expect, or compare settings to find out which ones are worth turning on.</p>
-    <p>Every result comes from the same pinned workload: a context ladder (512 / 1k / 2k / 4k / 8k / 16k tokens of synthetic code with a planted constant). Run it yourself from the menu bar in <a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLXCore.dmg">MLX Core</a>.</p>
+    <p>Every result comes from the same pinned workload: a context ladder (512 / 1k / 2k / 4k / 8k / 16k tokens of synthetic code with a planted constant). Run it yourself from the menu bar in <a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg">MLX-Serve</a>.</p>
   </div>
 
   <div class="controls">
@@ -419,6 +421,31 @@
 
   /// One row per family with a column per ladder rung; `pick` reads the
   /// figure to show, `fmt` renders it.
+  // Submitted model ids that have a tier-list row (the page gives every row
+  // id="tier-<id>"). Strips GGUF `#file` and LAN `@peer` suffixes before
+  // matching; anything else renders as plain text. Mirror of the app's
+  // TierListLinks anchors — keep the two in step.
+  const TIER_ANCHOR_FOR_REPO = {
+    "mlx-community/gemma-4-e4b-it-4bit": "gemma-4-e4b",
+    "mlx-community/gemma-4-12b-it-4bit": "gemma-4-12b",
+    "mlx-community/gemma-4-26b-a4b-it-4bit": "gemma-4-26b-a4b",
+    "mlx-community/gemma-4-26b-a4b-it-8bit": "gemma-4-26b-a4b",
+    "mlx-community/gemma-4-31b-it-4bit": "gemma-4-31b",
+    "ddalcu/Qwen3.6-27B-4bit-MTP-MLX-Serve": "qwen3.6-27b-mtp",
+    "ddalcu/Qwen3.8-27B-MLX-Serve-4bit": "qwen3.8-27b",
+    "ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit": "mimo-v2.6-9b",
+    "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit": "ternary-bonsai-2-27b",
+    "ddalcu/DeepSeek-V4-Flash-0731-iQ-MLX-3.3bpw": "deepseek-v4-flash",
+    "ddalcu/DeepSeek-V4-Flash-0731-MLX-Serve-mixed-2-3-8bit": "deepseek-v4-flash",
+    "ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit": "qwen3.6-35b-a3b",
+    "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit": "qwen3.8-flash-next",
+  };
+  function tierLinkFor(modelId) {
+    const base = String(modelId || "").split("#")[0].split("@")[0];
+    const anchor = TIER_ANCHOR_FOR_REPO[base];
+    if (!anchor) return esc(modelId);
+    return `<a href="../llm-tier-list/#tier-${anchor}">${esc(modelId)}</a>`;
+  }
   function renderFamilies(families, columnsTitle, pick, fmt, note) {
     const columns = LADDER;
     $("board-head").innerHTML = `
@@ -430,7 +457,7 @@
     $("board-body").innerHTML = families.map((f) => `
       <tr>
         <td>${esc(machineLabel(f.hardware))}</td>
-        <td class="model-cell">${esc(f.modelId)}${f.notes.length ? `<div class="note-cell">${esc(f.notes.join(" · "))}</div>` : ""}</td>
+        <td class="model-cell">${tierLinkFor(f.modelId)}${f.notes.length ? `<div class="note-cell">${esc(f.notes.join(" · "))}</div>` : ""}</td>
         <td class="chips">${chipsHtml(f)}</td>
         ${columns.map((t) => {
           const r = f.rungs.get(t);
@@ -472,7 +499,7 @@
     if (empty) {
       $("board-state").textContent = state.rows.length
         ? "No results match those filters yet."
-        : "No results yet. Be the first to share one from MLX Core.";
+        : "No results yet. Be the first to share one from MLX-Serve.";
       $("board-note").textContent = "";
     }
   }

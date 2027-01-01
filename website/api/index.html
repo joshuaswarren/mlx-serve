@@ -65,8 +65,8 @@
 
   <nav>
     <a href="../" class="nav-logo">
-      <img src="../appiconb.png" alt="MLX Core" class="nav-logo-img">
-      <span>mlx-serve</span>
+      <img src="../appiconb.png" alt="MLX-Serve" class="nav-logo-img">
+      <span>MLX-Serve</span>
       <span class="nav-ver"></span>
     </a>
     <input type="checkbox" id="nav-toggle" class="nav-toggle-input">
@@ -78,6 +78,7 @@
           <li><a href="../#performance">Performance</a></li>
           <li><a href="../#features">Features</a></li>
           <li><a href="../#faq">FAQ</a></li>
+          <li><a href="../blog/">Blog</a></li>
         </ul>
       </li>
       <li class="nav-sub hide-mobile">
@@ -103,7 +104,7 @@
       <li><a href="../llm-tier-list/" class="hide-mobile">Tier list</a></li>
       <li><a href="../benchmarks/" class="hide-mobile">Benchmarks</a></li>
       <li><a href="https://github.com/ddalcu/mlx-serve" class="nav-github" target="_blank" rel="noopener" aria-label="GitHub"><svg viewBox="0 0 16 16"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a></li>
-      <li><a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLXCore.dmg" class="nav-dl nav-dl-desktop">Download</a></li>
+      <li><a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg" class="nav-dl nav-dl-desktop">Download</a></li>
       <li><a href="https://apps.apple.com/us/app/mlx-chat-local-ai/id6787603518" class="nav-appstore" target="_blank" rel="noopener"><img src="../assets/appstore.svg" alt="Download on the App Store" width="120" height="40"></a></li>
     </ul>
     <label for="nav-toggle" class="nav-burger" aria-label="Menu"><span></span><span></span><span></span></label>
@@ -136,7 +137,7 @@
     </div>
 
     <h2 id="start">Getting started</h2>
-    <p>Start the server from the <a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLXCore.dmg">MLX Core app</a> (it runs whenever a model is loaded) or from the <a href="../cli/">CLI</a>:</p>
+    <p>Start the server from the <a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg">MLX-Serve app</a> (it runs whenever a model is loaded) or from the <a href="../cli/">CLI</a>:</p>
     <div class="code-doc"><pre>mlx-serve serve          <span class="c"># serves everything under ~/.mlx-serve/models, loads on demand</span>
 mlx-serve run gemma4     <span class="c"># or: download one model, serve it, and chat</span></pre></div>
     <p>The default port is <code>11234</code> (<code>--port</code> to change it). Models are addressed by name — the <code>model</code> field accepts a model's directory name, an <code>org/repo</code> id, or an Ollama-style short name with tag. A request naming a discovered-but-unloaded model loads it on the fly.</p>
@@ -216,9 +217,10 @@ claude   <span class="c"># Claude Code now talks to your Mac</span></pre></div>
       <tr><td><code>size</code></td><td><code>"WxH"</code>, rounded to the backend's own grid: FLUX to a multiple of 32 in 256–1536, Krea and Mage-Flow to a multiple of 16 in 256–2048. Omitted in <code>"edit"</code> mode means "match the source".</td></tr>
       <tr><td><code>image</code> + <code>mode</code></td><td>Base64 source image with <code>"variation"</code> (img2img, plus <code>strength</code> 0–1) or <code>"edit"</code> (instruction edit on FLUX.2 or Mage-Flow Edit — "make the hair blue" keeps subject and scene).</td></tr>
       <tr><td><code>ref_images</code></td><td>Up to 3 extra base64 reference images beside <code>image</code> in <code>"edit"</code> mode — refer to them by number in the prompt: <i>"replace the face of the man in image 1 with the face from image 2"</i>. Each keeps its own aspect ratio.</td></tr>
-      <tr><td><code>lora_paths</code> / <code>lora_scales</code></td><td>Runtime style LoRAs (<code>.safetensors</code>, diffusers / kohya / PEFT layouts), up to 8, absolute paths. They stack: every adapter is summed at forward time, never merged, so nothing is re-quantized. Each file's own declared alpha is honored. The singular <code>lora_path</code> / <code>lora_scale</code> still works.</td></tr>
+      <tr><td><code>lora_paths</code> / <code>lora_scales</code></td><td>Runtime style LoRAs (<code>.safetensors</code>, diffusers / kohya / PEFT layouts, and LoKr on FLUX.2 and Krea), up to 8, absolute paths. They stack: every adapter is summed at forward time, never merged, so nothing is re-quantized. Each file's own declared alpha is honored. The singular <code>lora_path</code> / <code>lora_scale</code> still works.</td></tr>
       <tr><td><code>cond_gain</code> / <code>cond_weights</code></td><td>Text-conditioning rebalance knobs.</td></tr>
       <tr><td><code>steps</code>, <code>seed</code></td><td>Sampler steps, reproducibility.</td></tr>
+      <tr><td><code>stream</code>, <code>preview</code>, <code>preview_max_side</code></td><td>SSE progress ending in <code>complete</code>. Opt-in <code>"preview": true</code> attaches a Latent2RGB JPEG to each denoise step (default off; <code>preview_max_side</code> default 256, <code>0</code> = latent native; unsupported on Mage-Flow).</td></tr>
     </table>
 
     <h3><span class="method m-post">POST</span><code>/v1/images/edits</code></h3>
@@ -267,7 +269,7 @@ claude   <span class="c"># Claude Code now talks to your Mac</span></pre></div>
       <tr><td><code>lora_paths</code> / <code>lora_scales</code></td><td>Same stacked-LoRA grammar as the image endpoint.</td></tr>
     </table>
 
-    <p><b>MiniMax-H3</b> — narrower on purpose: no CFG scale and no pipeline mode (it is CFG-distilled and single-pipeline), and frame counts live on its own ladder. New in v26.8.2. It ships as two partitions that carry the same files and differ only in which conditioning they were trained for, so the server reads the pack's declared <code>tasks</code> and refuses what that build would ignore: FL2VA does keyframes and chained windows, REF2VA does references.</p>
+    <p><b>MiniMax-H3</b> — narrower on purpose: no CFG scale and no pipeline mode (it is CFG-distilled and single-pipeline), and frame counts live on its own ladder. New in v26.8.2. It ships as two partitions that carry the same files and differ only in which conditioning they were trained for, so the server reads the pack's declared <code>tasks</code> and refuses what that build would ignore: FL2VA does keyframes, REF2VA does references, and both chain windows.</p>
     <table class="ep-table">
       <tr><th>Field</th><th>Meaning</th></tr>
       <tr><td><code>prompt</code></td><td>Required. Describe the scene, then the sound after <code>overall_soundscape:</code>.</td></tr>
@@ -276,8 +278,9 @@ claude   <span class="c"># Claude Code now talks to your Mac</span></pre></div>
       <tr><td><code>turbo</code></td><td><code>true</code> attaches the 4-step distillation adapter (about 2× faster end to end, slightly softer). <code>steps</code> then defaults to 4 and 4 is the floor; without turbo the default is 30.</td></tr>
       <tr><td><code>fast</code></td><td>The fast recipe (velocity cache + attention broadcast, about 2.8× at 768p) is on by default. <code>false</code> keeps every forward dense.</td></tr>
       <tr><td><code>first_frame_image</code> / <code>last_frame_image</code></td><td>FL2VA only. Base64 photo anchoring the start and/or end of the clip. An undecodable image is a <code>400</code>, never a silent text-to-video.</td></tr>
-      <tr><td><code>chain_windows</code></td><td>FL2VA only, 1–6. Generates that many back-to-back windows of <code>num_frames</code>, each continuing from the last frame of the one before, for a longer clip.</td></tr>
+      <tr><td><code>chain_windows</code></td><td>1–6. Generates that many back-to-back windows of <code>num_frames</code> for a longer clip. FL2VA continues each window from the last frame of the one before; REF2VA and FastH3 Omni keep your references on every window and add the previous window's tail as one more video reference, so a chained request takes at most 2 <code>ref_videos</code> and 11 references in all.</td></tr>
       <tr><td><code>ref_images</code> / <code>ref_videos</code> / <code>ref_audios</code></td><td>REF2VA only. Base64 PNG/JPEG strings, <code>{"frames": […], "audio": "…"}</code> objects, and WAV strings. Refer to them in the prompt by number: <code>&lt;Picture 1&gt;</code>, <code>&lt;Video 1&gt;</code>, <code>&lt;Audio 1&gt;</code>. <code>ref_image_size</code> is <code>"match"</code> (default) or <code>"max"</code>.</td></tr>
+      <tr><td><code>init_video</code> / <code>init_step</code></td><td>Video-to-video. <code>{"frames": […], "audio": "…"}</code> with exactly <code>width</code>×<code>height</code> frames on the snapped frame count, and the step to start from (1 to <code>steps</code>−1): the clip is noised to that step and only the remaining steps run, so a higher step keeps more of its motion and framing and leaves less to change. How much a step keeps depends on the model's schedule (the log prints the step's noise level, <code>sigma_k</code>): on some packs half the steps still leaves an almost fresh clip, so try a few steps. The soundtrack is optional: without it the clip is treated as silent and the output's sound stays near silent. To keep the original sound, send it (picture and sound stay in step); for the original audio bit-for-bit, mux it back over the output. Not on FastH3 Omni or with <code>chain_windows</code>.</td></tr>
       <tr><td><code>lora_paths</code> / <code>lora_scales</code></td><td>Same stacked grammar again, and turbo is simply file 0 of that stack, so a style LoRA rides on top of it.</td></tr>
       <tr><td><code>steps</code> / <code>seed</code></td><td>Sampler steps and reproducibility.</td></tr>
     </table>
@@ -329,9 +332,9 @@ curl "http://mac.local:11234/v1/models?api_key=&lt;key&gt;"</pre></div>
   <section class="section" style="padding-top: 0;">
     <div class="cta-band reveal">
       <h2>Point your code at your Mac.</h2>
-      <p>Download MLX Core or <code>brew install mlx-serve</code>, load a model, and every endpoint above is live on localhost.</p>
+      <p>Download the MLX-Serve app or <code>brew install mlx-serve</code>, load a model, and every endpoint above is live on localhost.</p>
       <div class="hero-ctas">
-        <a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLXCore.dmg" class="btn btn-primary">Download for Mac</a>
+        <a href="https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg" class="btn btn-primary">Download for Mac</a>
         <a href="../cli/" class="btn btn-secondary">CLI reference</a>
       </div>
     </div>

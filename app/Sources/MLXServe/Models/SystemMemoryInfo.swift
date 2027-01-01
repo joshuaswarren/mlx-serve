@@ -1,7 +1,4 @@
 import Foundation
-#if canImport(Metal)
-import Metal
-#endif
 
 /// This Mac's memory, framed the way a model picker needs it: how much RAM the
 /// machine HAS, and how much of it can actually be USED for a model.
@@ -9,10 +6,13 @@ struct SystemMemoryInfo: Equatable {
     let totalBytes: UInt64
     let usableBytes: UInt64
 
-    private static let bytesPerGiB = 1_073_741_824.0
+    static let bytesPerGiB = 1_073_741_824.0
+    /// The share of the usable budget a model may fill and still leave room for context; past it a fit is `.tight`.
+    static let comfortableShare = 0.85
 
     var totalGB: Double { Double(totalBytes) / Self.bytesPerGiB }
     var usableGB: Double { Double(usableBytes) / Self.bytesPerGiB }
+    var comfortableBytes: UInt64 { UInt64(Double(usableBytes) * Self.comfortableShare) }
 
     /// Whole-GB labels — Macs report memory in exact powers of two, so rounding
     /// is exact in practice and avoids a distracting "23.8 GB".
@@ -30,28 +30,22 @@ struct SystemMemoryInfo: Equatable {
     /// compares are close enough that whole-GB rounding would hide differences.
     static func preciseGB(_ gb: Double) -> String { String(format: "%.1f GB", gb) }
 
-    /// How a model needing `neededGB` fits this Mac's USABLE budget. The 0.85
-    /// band flags models that technically fit but leave almost no room for
-    /// context or anything else running.
+    /// How a model needing `neededGB` fits this Mac's USABLE budget. The band
+    /// past `comfortableShare` flags models that technically fit but leave
+    /// almost no room for context or anything else running.
     func fit(neededGB: Double) -> MemoryFit {
         guard usableGB > 0 else { return .comfortable }
         if neededGB > usableGB { return .exceeds }
-        if neededGB > usableGB * 0.85 { return .tight }
+        if neededGB > usableGB * Self.comfortableShare { return .tight }
         return .comfortable
     }
 
-    /// Live machine values. Total = physical RAM; usable = Metal's
-    /// recommendedMaxWorkingSetSize, falling back to ~75% of RAM when Metal is
-    /// unavailable (headless/CI).
+    /// Live machine values. Total = physical RAM; usable = the GPU working-set
+    /// cap (`SystemMetrics.gpuMemoryLimitBytes`), falling back to ~75% of RAM
+    /// when nothing answers (headless/CI).
     static func current() -> SystemMemoryInfo {
         let total = ProcessInfo.processInfo.physicalMemory
-        var usable = total / 4 * 3
-        #if canImport(Metal)
-        if let device = MTLCreateSystemDefaultDevice() {
-            let workingSet = device.recommendedMaxWorkingSetSize
-            if workingSet > 0 { usable = workingSet }
-        }
-        #endif
+        let usable = SystemMetrics.gpuMemoryLimitBytes().map { UInt64($0) } ?? total / 4 * 3
         return SystemMemoryInfo(totalBytes: total, usableBytes: min(usable, total))
     }
 }

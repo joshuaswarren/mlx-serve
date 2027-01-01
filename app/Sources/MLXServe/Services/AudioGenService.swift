@@ -43,13 +43,14 @@ final class AudioGenService: ObservableObject {
             phase = .failed("Text is empty.")
             return
         }
-        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
+        let modelDir = request.lanModelId == nil ? ServerManager.resolveModelDir(repo: request.model.repo) : nil
+        guard request.lanModelId != nil || modelDir != nil || server.hasLocalModel(request.model.repo) else {
             phase = .failed("Model \(request.model.repo) is not downloaded. Download it first.")
             return
         }
 
         task?.cancel()
-        phase = .running(step: 0, total: 3, message: "Loading model…")
+        phase = .running(step: 0, total: 3, message: L10n.text("Loading model…"))
         log = []
 
         let outputPath = Self.makeOutputPath(text: request.text)
@@ -60,7 +61,10 @@ final class AudioGenService: ObservableObject {
         // already normalized to 24 kHz mono WAV by AudioReference. Send it
         // base64 as `ref_audio`; the server runs it through the ECAPA-TDNN
         // speaker encoder and conditions the talker on it.
-        let refB64: String? = request.refAudioPath.flatMap { path in
+        // Gated on the PRESET, here rather than in the pane: a model that
+        // cannot clone answers a named 400, and a clip left behind by a model
+        // switch must not reach it from the chat tool either.
+        let refB64: String? = AudioGenRequest.clonableReference(request).flatMap { path in
             (try? Data(contentsOf: URL(fileURLWithPath: path)))?.base64EncodedString()
         }
 
@@ -70,6 +74,11 @@ final class AudioGenService: ObservableObject {
                 if !keep, let id = loadedId { try? await server.unloadModel(id: id) }
             }
             do {
+                if request.model.backend == .phonon, let path = modelDir, let voice = request.voice {
+                    phase = .running(step: 0, total: 0, message: L10n.text("Preparing voice…"))
+                    try await PhononVoiceCatalog.prepare(voice, in: URL(fileURLWithPath: path))
+                    try Task.checkCancellation()
+                }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
                     lanModelId: request.lanModelId, repo: request.model.repo)
                 loadedId = unloadId
@@ -78,8 +87,8 @@ final class AudioGenService: ObservableObject {
                 // a growing frame count (total=0 → indeterminate bar); the
                 // `complete` event carries the WAV as base64.
                 var wav: Data? = nil
-                var reqJson: [String: Any] = ["model": modelId, "input": text]
-                if let refB64 { reqJson["ref_audio"] = refB64 }
+                let reqJson = Self.requestBody(
+                    modelName: modelId, text: text, speed: request.speed, refAudioB64: refB64, voice: request.voice)
                 for try await ev in api.streamGeneration(
                     port: port, path: "/v1/audio/speech",
                     json: reqJson) {
@@ -87,22 +96,23 @@ final class AudioGenService: ObservableObject {
                     case "progress":
                         let step = ev["step"] as? Int ?? 0
                         let total = ev["total"] as? Int ?? 0
-                        let stage = ev["stage"] as? String ?? "Generating audio"
+                        let stage = ev["stage"] as? String ?? L10n.text("Generating audio")
                         // ~0.08s of audio per talker frame (1920 samples @ 24 kHz).
                         let secs = Double(step) * 1920.0 / 24000.0
                         let msg = total == 0 && step > 0
-                            ? String(format: "%@ — ~%.1fs", stage, secs) : "\(stage)…"
+                            ? L10n.format("%@ — ~%.1fs", L10n.text(stage), secs) : L10n.format("%@…", L10n.text(stage))
                         phase = .running(step: step, total: total, message: msg)
                     case "complete":
-                        if let b64 = ev["data"] as? String { wav = Data(base64Encoded: b64) }
+                        if let b64 = ev["data"] as? String { wav = await offMain { Data(base64Encoded: b64) } }
                     case "error":
                         await releaseIfNeeded()
-                        phase = .failed(ev["message"] as? String ?? "Synthesis failed.")
+                        phase = .failed(ev["message"] as? String ?? L10n.text("Synthesis failed."))
                         return
                     default:
                         break
                     }
                 }
+                try Task.checkCancellation()
                 await releaseIfNeeded()
                 guard let wav, wav.count > 44 else {
                     phase = .failed("Server returned an empty audio response.")
@@ -134,7 +144,7 @@ final class AudioGenService: ObservableObject {
         guard !request.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MediaGenError.emptyInput("Text")
         }
-        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
+        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil || server.hasLocalModel(request.model.repo) else {
             throw MediaGenError.notDownloaded(request.model.name)
         }
 
@@ -154,12 +164,11 @@ final class AudioGenService: ObservableObject {
         }
         do {
             var wav: Data? = nil
-            var reqJson: [String: Any] = ["model": modelId, "input": request.text,
-                                          "speed": request.speed]
-            if let ref = request.refAudioPath,
-               let data = try? Data(contentsOf: URL(fileURLWithPath: ref)) {
-                reqJson["ref_audio"] = data.base64EncodedString()
+            let refB64: String? = AudioGenRequest.clonableReference(request).flatMap { ref in
+                (try? Data(contentsOf: URL(fileURLWithPath: ref)))?.base64EncodedString()
             }
+            let reqJson = Self.requestBody(
+                modelName: modelId, text: request.text, speed: request.speed, refAudioB64: refB64, voice: request.voice)
             for try await ev in api.streamGeneration(
                 port: port, path: "/v1/audio/speech", json: reqJson) {
                 switch MediaSSE.classify(ev) {
@@ -173,13 +182,14 @@ final class AudioGenService: ObservableObject {
                         : MediaSSE.stageLabel(stage)
                     report(step, total, msg)
                 case .complete:
-                    if let b64 = ev["data"] as? String { wav = Data(base64Encoded: b64) }
+                    if let b64 = ev["data"] as? String { wav = await offMain { Data(base64Encoded: b64) } }
                 case .failed(let m):
                     throw MediaGenError.server(m)
                 case .ignored:
                     break
                 }
             }
+            try Task.checkCancellation()
             guard let wav, wav.count > 44 else {
                 throw MediaGenError.server("Server returned an empty audio response.")
             }
@@ -215,18 +225,26 @@ final class AudioGenService: ObservableObject {
         recent = MediaRecents.scan(root: MediaStorage.audiosRoot, suffix: ".wav")
     }
 
+    /// The `/v1/audio/speech` request body. Static + pure so tests pin the
+    /// wire contract: model, text, speed, and the optional reference clip.
+    nonisolated static func requestBody(modelName: String, text: String, speed: Double,
+                                        refAudioB64: String?, voice: String? = nil) -> [String: Any] {
+        var json: [String: Any] = ["model": modelName, "input": text, "speed": speed]
+        if let voice { json["voice"] = voice }
+        else if let refAudioB64 { json["ref_audio"] = refAudioB64 }
+        return json
+    }
+
     /// `<clip>.txt` settings sidecar written beside each generated clip.
     nonisolated static func settingsText(_ request: AudioGenRequest, modelName: String) -> String {
         var lines: [String] = [
             "model: \(modelName)",
             "speed: \(String(format: "%.2f", request.speed))",
-            "temperature: \(String(format: "%.2f", request.temperature))",
         ]
-        if let ref = request.refAudioPath, !ref.isEmpty {
+        if let voice = request.voice { lines.append("voice: \(voice)") }
+        if let ref = AudioGenRequest.clonableReference(request) {
             lines.append("reference_voice: \((ref as NSString).lastPathComponent)")
         }
-        let refText = request.refText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !refText.isEmpty { lines.append("reference_transcript: \(refText)") }
         var out = lines.joined(separator: "\n")
         out += "\n\n# Text\n" + request.text.trimmingCharacters(in: .whitespacesAndNewlines)
         return out + "\n"

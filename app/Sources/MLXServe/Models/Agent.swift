@@ -202,64 +202,36 @@ struct Agent: Identifiable, Codable, Equatable {
     }
 }
 
-/// The editor's reasoning-budget choices, in the server's own `reasoning_effort`
-/// denominations (`effortBudget`: low 512 / medium 2048 / high 8192; unlimited
-/// = -1). Stored as TOKENS in `Agent.reasoningBudget` so the wire stays
-/// `reasoning_budget` — sending `reasoning_effort` would also flip thinking
-/// on/off, which the Capabilities tri-state owns.
-enum AgentReasoningEffort: CaseIterable {
-    case low, medium, high, unlimited
-
-    var budgetTokens: Int {
-        switch self {
-        case .low: return 512
-        case .medium: return 2048
-        case .high: return 8192
-        case .unlimited: return -1
-        }
-    }
-
-    var label: String {
-        switch self {
-        case .low: return "Low"
-        case .medium: return "Medium"
-        case .high: return "High"
-        case .unlimited: return "Unlimited"
-        }
-    }
-
-    /// The level a token count reads as: any negative is unlimited, anything
-    /// else snaps to the closest finite level — older builds stored raw
-    /// numbers, and the app default can be any preset.
-    static func nearest(to budget: Int) -> AgentReasoningEffort {
-        guard budget >= 0 else { return .unlimited }
-        let finite: [AgentReasoningEffort] = [.low, .medium, .high]
-        return finite.min { abs($0.budgetTokens - budget) < abs($1.budgetTokens - budget) } ?? .high
-    }
-}
-
-/// Which voice an agent speaks with. Mirrors the three engines the app's voice
-/// picker already offers (`VoiceEngine`), so an agent voice is exactly one of
-/// the choices a user can make globally — no fourth code path.
+/// Which voice an agent speaks with. Mirrors the engines the app's voice picker offers (`VoiceEngine`), so an agent
+/// voice is exactly one of the choices a user can make globally — no code path of its own.
 enum AgentVoice: Codable, Equatable, Hashable, Sendable {
     /// macOS `AVSpeechSynthesizer`; the identifier ("" = the system default).
     case system(String)
     /// Kokoro voice name, or a comma-separated blend ("af_bella,af_sky").
     case kokoro(String)
+    case phonon
     /// Qwen3-TTS voice clone; the reference clip's path.
     case clone(String)
+    /// An LFM3 voice id (`<language>-<female|male>`).
+    case lfm3(String)
+    case customTTS(CustomVoice)
 
     var engine: VoiceEngine {
         switch self {
         case .system: return .system
         case .kokoro: return .kokoro
+        case .phonon: return .phonon
         case .clone: return .clone
+        case .customTTS: return .customTTS
+        case .lfm3: return .lfm3
         }
     }
 
     var value: String {
         switch self {
-        case .system(let v), .kokoro(let v), .clone(let v): return v
+        case .customTTS(let config): return config.model
+        case .phonon: return "default"
+        case .system(let v), .kokoro(let v), .clone(let v), .lfm3(let v): return v
         }
     }
 
@@ -267,22 +239,33 @@ enum AgentVoice: Codable, Equatable, Hashable, Sendable {
         switch engine {
         case .system: self = .system(value)
         case .kokoro: self = .kokoro(value)
+        case .phonon: self = .phonon
         case .clone: self = .clone(value)
+        case .customTTS: self = .customTTS(CustomVoice(model: value))
+        case .lfm3: self = .lfm3(value)
         }
     }
 
-    private enum CodingKeys: String, CodingKey { case engine, value }
+    private enum CodingKeys: String, CodingKey { case engine, value, custom }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let engine = try c.decode(VoiceEngine.self, forKey: .engine)
+        if engine == .customTTS, let config = try c.decodeIfPresent(CustomVoice.self, forKey: .custom) {
+            self = .customTTS(config)
+            return
+        }
         self.init(engine: engine, value: try c.decodeIfPresent(String.self, forKey: .value) ?? "")
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(engine, forKey: .engine)
-        try c.encode(value, forKey: .value)
+        if case .customTTS(let config) = self {
+            try c.encode(config, forKey: .custom)
+        } else {
+            try c.encode(value, forKey: .value)
+        }
     }
 }
 
@@ -313,7 +296,7 @@ struct AgentCapabilities: Codable, Equatable, Sendable {
     static let loopTools: Set<AgentToolKind> = [
         .shell, .cwd, .readFile, .writeFile, .editFile, .searchFiles, .listFiles,
         .saveMemory, .createTask, .listProcesses, .readProcessOutput, .killProcess,
-        .generateImage, .generateSpeech, .generateMusic, .generateVideo,
+        .generateImage, .generateSpeech, .generateMusic, .generateSound, .generateVideo,
     ]
 
     static let webTools: Set<AgentToolKind> = [.browse, .webSearch]

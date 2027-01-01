@@ -211,6 +211,46 @@ except Exception as e:
 run_test "optional tools with json_schema direct answer" "$( [ "$OK_OPTIONAL_SCHEMA" = ok ] && echo PASS || echo FAIL )" "$OK_OPTIONAL_SCHEMA"
 echo ""
 
+# ── Test 4d: a call to an undeclared tool reaches the client, as on chat completions ──
+echo "--- Test 4d: undeclared tool call passes through ---"
+OK_UNDECLARED=$(python3 - "$BASE" <<'PY'
+import json, sys, urllib.request
+
+fn = {"name": "execute", "description": "Run a script. A script may use read_file({path}).",
+      "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}
+ask = 'Call the tool read_file with path "notes.txt" now. Use exactly the tool name read_file. /no_think'
+
+def post(path, **body):
+    body = {"model": "mlx-serve", "temperature": 0, **body}
+    req = urllib.request.Request(sys.argv[1] + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=120).read().decode()
+
+def calls(response):
+    return [(o["name"], json.loads(o["arguments"])) for o in response["output"] if o["type"] == "function_call"]
+
+chat = json.loads(post("/v1/chat/completions", max_tokens=256, messages=[{"role": "user", "content": ask}],
+                       tools=[{"type": "function", "function": fn}]))
+want = [(c["function"]["name"], json.loads(c["function"]["arguments"]))
+        for c in chat["choices"][0]["message"].get("tool_calls") or []]
+req = {"max_output_tokens": 256, "input": ask, "tools": [{"type": "function", **fn}]}
+plain = calls(json.loads(post("/v1/responses", **req)))
+events = [json.loads(l[6:]) for l in post("/v1/responses", stream=True, **req).splitlines() if l.startswith("data: {")]
+streamed = calls(events[-1]["response"])
+if not want or want[0][0] != "read_file":
+    print("skip")
+elif plain == want and streamed == want:
+    print("ok")
+else:
+    print(f"fail: chat {want}, responses {plain}, streamed {streamed}")
+PY
+)
+if [ "$OK_UNDECLARED" = skip ]; then
+    echo "  SKIP: this model did not call the undeclared tool on chat completions"
+else
+    run_test "undeclared tool call passes through" "$( [ "$OK_UNDECLARED" = ok ] && echo PASS || echo FAIL )" "$OK_UNDECLARED"
+fi
+echo ""
+
 # ── Test 5: previous_response_id + function_call_output round-trip ──
 echo "--- Test 5: function tool result round-trip ---"
 if [ "$OK" = ok ]; then
@@ -246,6 +286,79 @@ except Exception as e:
 else
     run_test "function tool result round-trip" "FAIL" "initial function_call failed"
 fi
+echo ""
+
+# ── Test 5b: namespace tool group (Codex MCP shape) reaches the model and splits back ──
+echo "--- Test 5b: namespace tool group returns (namespace, name) ---"
+RESULT_NS=$(curl -sf "$BASE/v1/responses" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"mlx-serve",
+    "input":"What is the weather in Paris? Use the get_weather tool.",
+    "tools":[{"type":"namespace","name":"mcp__demo__","description":"Demo MCP server","tools":[{"type":"function","name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}],
+    "tool_choice":"required",
+    "max_output_tokens":128,
+    "temperature":0
+  }')
+
+OK_NS=$(echo "$RESULT_NS" | python3 -c "
+import sys, json
+try:
+    r = json.loads(sys.stdin.read())
+    fc = next((it for it in r['output'] if it['type'] == 'function_call'), None)
+    assert fc is not None, 'no function_call output item'
+    # The expanded wire name must split back to (namespace, child name).
+    assert fc.get('name') == 'get_weather', f'unexpected fn: {fc.get(\"name\")}'
+    assert fc.get('namespace') == 'mcp__demo__', f'namespace not restored: {fc.get(\"namespace\")!r}'
+    args = json.loads(fc['arguments'])
+    assert isinstance(args.get('city'), str), 'city arg missing'
+    print('ok')
+except Exception as e:
+    print(f'fail:{e}')
+" 2>/dev/null)
+run_test "namespace tool group round-trip" "$( [ "$OK_NS" = ok ] && echo PASS || echo FAIL )" "$OK_NS"
+echo ""
+
+# ── Test 5c: streaming namespace group — both function_call item events carry the split namespace ──
+echo "--- Test 5c: streaming namespace group emits namespace ---"
+EVENTS_NS=$(curl -sf -N "$BASE/v1/responses" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"mlx-serve",
+    "input":"What is the weather in Paris? Use the get_weather tool.",
+    "tools":[{"type":"namespace","name":"mcp__demo__","description":"Demo MCP server","tools":[{"type":"function","name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}],
+    "tool_choice":"required",
+    "stream":true,
+    "max_output_tokens":128,
+    "temperature":0
+  }' 2>/dev/null)
+
+OK_NS_S=$(echo "$EVENTS_NS" | python3 -c "
+import sys, json
+try:
+    items, delta, args_done, completed = {}, False, False, False
+    for line in sys.stdin:
+        if not line.startswith('data: '): continue
+        try: ev = json.loads(line[6:])
+        except Exception: continue
+        t = ev.get('type','')
+        if t in ('response.output_item.added','response.output_item.done') and ev.get('item',{}).get('type')=='function_call':
+            items['added' if t.endswith('added') else 'done'] = ev['item']
+        elif t == 'response.function_call_arguments.delta': delta = True
+        elif t == 'response.function_call_arguments.done': args_done = True
+        elif t == 'response.completed': completed = True
+    for k in ('added','done'):
+        it = items.get(k)
+        assert it is not None, 'missing output_item.' + k
+        assert it.get('name') == 'get_weather', k + ': unexpected name ' + repr(it.get('name'))
+        assert it.get('namespace') == 'mcp__demo__', k + ': namespace not split into event: ' + repr(it.get('namespace'))
+    assert delta and args_done, 'arguments delta/done missing'
+    assert completed, 'no response.completed'
+    print('ok')
+except Exception as e:
+    print(f'fail:{e}')
+" 2>/dev/null)
+run_test "streaming namespace group events carry namespace" "$( [ "$OK_NS_S" = ok ] && echo PASS || echo FAIL )" "$OK_NS_S"
 echo ""
 
 # ── Test 6: text.format.json_schema enforces structure ──
