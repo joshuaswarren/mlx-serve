@@ -46,6 +46,7 @@ final class GlpControlTests: XCTestCase {
     func testOnlyGlpCapablePacksOfferTheGlpSection() {
         XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "qwen4_exp"))
         XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "qwen4_moe_text"))
+        XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "agnes_pro"))
         XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "deepseek_v41"))
         XCTAssertFalse(ModelSettingsApply.hasGlpRoute(modelType: "qwen3_5"))
         XCTAssertFalse(ModelSettingsApply.hasGlpRoute(modelType: nil))

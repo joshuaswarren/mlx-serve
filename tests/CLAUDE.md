@@ -150,6 +150,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_plugin_kit_linux.sh` **H** Linux/CUDA server, native kit and probe, install, startup refusals, pathname swap and conformance under either `umask 022` or `002`
 
 **Architectures (live)**
+- `test_agnes_pro.sh` **E** Agnes 3.1 Pro reasoning, sparse retrieval, tool calls and images
 - `test_qwen4_w8a8.sh` **E** Qwen4-35B on NAX, packed decode and optional prompt projections with and without routed experts
 - `test_qwen4_head_quant.sh` **E** a gs 128 head in a gs 64 Qwen4 pack boots and answers · `test_qwen4_exp.sh` **E** Flash Next (external PLE or embedded `shards.N` / `shard_N`) · `test_qwen4_mtp_{padded_head,head_persist}.sh` **E** its MTP head
 - `test_qsa_nax_prefill.py` **R** QSA NAX prefill · `qsa_nax_precision.py` float64 QSA kernel oracle

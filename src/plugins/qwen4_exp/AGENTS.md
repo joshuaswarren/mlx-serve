@@ -1,9 +1,9 @@
-# qwen4_exp plugin (Qwen3.8-Flash-Next, Qwen4, Qwen4-MoE)
+# qwen4_exp plugin (Qwen3.8-Flash-Next, Qwen4, Qwen4-MoE, Agnes 3.1 Pro)
 
-Owns `qwen4_exp`, `qwen4_exp_text` and Qwen4's `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text` (the same trunk:
+Owns `qwen4_exp`, `qwen4_exp_text`, `agnes_pro`, `agnes_pro_text` and Qwen4's `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text` (the same trunk:
 dense Qwen4 has no PLE and a dense MLP, both take transformers' QSA defaults per type): a qwen3_5 GDN+MoE trunk in 4
 hyper-connection streams, n-gram PLE (`ngram_table.bin` or the n-gram rows embedded in the pack's shards), QSA sparse
-attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. Pack layouts: `docs/reference.md`
+attention past `indexer_budget`, an optional in-checkpoint MTP layer, a Qwen3-VL tower. Pack layouts: `docs/reference.md`
 "Qwen4 packs"; fixtures and oracle: `fixtures/MANIFEST.md`.
 
 - Table: `config.zig` (MLX-free claims + parse; a pack that shipped an unscaled rope also answers `Parsed.scaling` — the `config_overrides` document that YaRNs it and the window it resolves to, so a client offers the extension without knowing this arch)

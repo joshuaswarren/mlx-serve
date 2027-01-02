@@ -66,6 +66,7 @@ const cases = [_]Case{
     case("mlx-community_Inkling-2-Mini-4bit"),
     case("mlx-community_Qwen3.8-Flash-Next-4bit"),
     case("Jundot_Qwen3.8-Flash-Next-oQ4e-mtp"),
+    pinned("agnes_pro-oq4e"),
     pinned("glm5_next-mlx-community-4bit"),
     pinned("bailing_hybrid-ling-3.0-tiny-4bit"),
     pinned("dory2"),
@@ -88,7 +89,7 @@ const uncovered = [_][]const u8{
     "qwen3_moe_text",   "qwen4_exp_text",
     "qwen3_5_text",     "qwen3_5_moe_text",
     "glm5_next_text",   "nemo_speechlm",
-    "nemotron_transcribe",
+    "nemotron_transcribe", "agnes_pro_text",
     // Qwen4: pinned by the plugin's own configs (`tiny_dense`).
     "qwen4",            "qwen4_text",
     "qwen4_moe",        "qwen4_moe_text",

@@ -3,8 +3,9 @@
 - Plugin proofs: `fixture.zig` writes tiny random packs (bf16 and 4-bit, QSA budget 8, PLE on a GDN layer,
   raw bf16 `ngram_table.bin`); the oracle is `*.tape` here, recorded from the legacy forward on an M5 Ultra before
   it was deleted (`proof_test.zig`, `served_test.zig`, `oracle_test.zig`); the tapes cannot be re-recorded.
-- Parse: `src/fixtures/model-configs/qwen4_exp-iq-mlx-4.7bpw.json` (ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw)
-  and `qwen4_exp-nvidia-fp4.json` (NVIDIA's ModelOpt FP4), against the engine's `parseConfig` (`model_config.zig`).
+- Parse: `src/fixtures/model-configs/qwen4_exp-iq-mlx-4.7bpw.json` (ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw),
+  `qwen4_exp-nvidia-fp4.json` (NVIDIA's ModelOpt FP4) and `agnes_pro-oq4e.json` (rbourgeat/Agnes-3.1-Pro-oQ4e,
+  per-tensor overrides trimmed to two), against the engine's `parseConfig` (`model_config.zig`).
 - HF reference (env-gated, `forward.zig`): `tests/dump_qwen4_exp_fixtures.py build|dump` writes a tiny HF model,
   its converted pack and `fixture.safetensors` under `~/claude-tmp/qwen4-tiny/`; run with `QWEN4_TEST_MODEL=<pack>`
   plus `QWEN4_FIXTURE`, `QWEN4_FIXTURE_BF16` (streams at cos 0.999) or `QWEN4_FIXTURE_VISION`;

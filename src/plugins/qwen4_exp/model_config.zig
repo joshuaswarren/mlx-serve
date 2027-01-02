@@ -117,6 +117,10 @@ const nvidia_processor =
     \\ "merge_size": 2, "processor_class": "Qwen3VLProcessor"}
 ;
 
+test "qwen4_exp model config: Agnes 3.1 Pro oQ4e matches the engine with both stop tokens" {
+    try expectEngineParse(&.{ .{ .name = "config.json", .bytes = config.agnes_pack }, .{ .name = "generation_config.json", .bytes = iq_generation } });
+}
+
 test "qwen4_exp model config: the iQ-MLX 4.7bpw pack equals the engine's parse, with its generation config" {
     try expectEngineParse(&.{ .{ .name = "config.json", .bytes = iq_pack }, .{ .name = "generation_config.json", .bytes = iq_generation } });
 }

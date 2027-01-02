@@ -2422,7 +2422,7 @@ fn parseYarnRopeParameters(config: *ModelConfig, cfg_obj: std.json.ObjectMap) !v
     const rp_val = jsonField(cfg_obj, "rope_parameters") orelse return;
     if (rp_val != .object) return;
     const rp = rp_val.object;
-    const rt = jsonField(rp, "rope_type") orelse return;
+    const rt = jsonField(rp, "rope_type") orelse jsonField(rp, "type") orelse return;
     if (!(rt == .string and std.mem.eql(u8, rt.string, "yarn"))) return;
 
     if (jsonField(rp, "original_max_position_embeddings")) |v| {

@@ -42,6 +42,7 @@ let supportedModelTypes: Set<String> = [
     "qwen3_moe", "qwen3_moe_text",
     "qwen4_exp", "qwen4_exp_text", // Qwen3.8-Flash-Next (GDN + QSA + n-gram PLE MoE)
     "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", // Qwen4 dense + MoE (qwen4_exp trunk)
+    "agnes_pro", "agnes_pro_text", // Agnes 3.1 Pro
     "qwen2",
     "llama", "mistral", "mistral_large5", "nemochonk", // Mistral 5 / NemoChonk (Mistral release / mlx-lm layout)
     "lfm2", "lfm2_vl", "lfm2-vl", "lfm2_moe", // Liquid LFM2.5; the VL tag adds a SigLIP2-NaFlex tower

@@ -56,6 +56,8 @@ pub const types = [_][]const u8{
     "qwen4_text",
     "qwen4_moe",
     "qwen4_moe_text",
+    "agnes_pro",
+    "agnes_pro_text",
     "glm5_next",
     "glm5_next_text",
     "bailing_hybrid",

@@ -1,7 +1,6 @@
-//! Qwen3.8-Flash-Next (`qwen4_exp`, `qwen4_exp_text`), Qwen4 (`qwen4`, `qwen4_text`: dense, no PLE) and Qwen4-MoE
-//! (`qwen4_moe`, `qwen4_moe_text`): one trunk. The claim, and the parse into `Parsed` plus the family's `Config`,
-//! read with the engine's semantics. MLX-free (discovery runs it). The fields carry the engine's `ModelConfig` names,
-//! so `model_config.zig` hands the trunk module its config one to one.
+//! Qwen3.8-Flash-Next, Qwen4 (dense, no PLE), Qwen4-MoE and Agnes 3.1 Pro share one trunk.
+//! Discovery runs this MLX-free parse. The fields carry the engine's `ModelConfig` names so
+//! `model_config.zig` hands the trunk module its config one to one.
 
 const std = @import("std");
 const env = @import("../../env.zig");
@@ -11,7 +10,7 @@ const generation = @import("../../sdk/config/generation.zig");
 const pack_index = @import("../../sdk/weights/pack_index.zig");
 const mrope = @import("../../sdk/vision/mrope.zig");
 
-pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" };
+pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "agnes_pro", "agnes_pro_text" };
 
 /// Coarse readout width for Qwen4's MTP draft rerank: exact top-32 trunk rescoring makes the
 /// shortlist width-insensitive, so 2-bit preserves acceptance while cutting coarse head reads.
@@ -144,7 +143,7 @@ pub const Config = struct {
     // The Qwen3-VL tower and its M-RoPE.
     qwen_vision: bool = false,
     stream_experts: bool = false,
-    /// Qwen4 and Qwen4-MoE: the template's default effort is high, so thinking is on unless a request says otherwise.
+    /// Qwen4, Qwen4-MoE and Agnes open a thinking block by default.
     thinks_by_default: bool = false,
     qv_depth: u32 = 0,
     qv_hidden: u32 = 0,
@@ -333,15 +332,14 @@ pub fn attentionInterval(cfg: std.json.ObjectMap, num_layers: u32, declared: u32
     var period: u32 = 0;
     for (lt.array.items, 0..) |item, i| {
         if (item != .string) return error.InvalidQwen4LayerTypes;
-        const attn = std.mem.eql(u8, item.string, "full_attention") or std.mem.eql(u8, item.string, "indexed_attention");
-        if (!attn and !std.mem.eql(u8, item.string, "linear_attention")) return error.InvalidQwen4LayerTypes;
+        const attn = std.mem.eql(u8, item.string, "full_attention") or std.mem.eql(u8, item.string, "indexed_attention") or
+            std.mem.eql(u8, item.string, "agnes_global_attention");
+        if (!attn and !std.mem.eql(u8, item.string, "linear_attention") and !std.mem.eql(u8, item.string, "agnes_delta_attention"))
+            return error.InvalidQwen4LayerTypes;
         if (attn and period == 0) period = @intCast(i + 1);
+        if (period != 0 and attn != ((i + 1) % period == 0)) return error.InvalidQwen4LayerTypes;
     }
     if (period == 0) return error.InvalidQwen4LayerTypes; // interval 0 reads as every layer full
-    for (0..num_layers) |i| {
-        const attn = !std.mem.eql(u8, lt.array.items[i].string, "linear_attention");
-        if (attn != ((i + 1) % period == 0)) return error.InvalidQwen4LayerTypes;
-    }
     if (declared != 0 and declared != period) return error.InvalidQwen4LayerTypes;
     return period;
 }
@@ -469,6 +467,8 @@ pub fn parseJson(c: *Config, outer: std.json.ObjectMap) ParseError!void {
         c.indexer_budget = d.budget;
         c.indexer_compress_ratio = d.ratio;
         c.thinks_by_default = true;
+    } else {
+        c.thinks_by_default = std.mem.eql(u8, mt.string, "agnes_pro") or std.mem.eql(u8, mt.string, "agnes_pro_text");
     };
     if (try q4U32(cfg, "ple_embed_dim")) |v| c.ple_embed_dim = v;
     if (try q4U32(cfg, "ple_conv_kernel_size")) |v| c.ple_conv_kernel = v;
@@ -627,7 +627,7 @@ fn parseYarn(c: *Config, cfg: std.json.ObjectMap) ParseError!void {
     const rpv = field(cfg, "rope_parameters") orelse return;
     if (rpv != .object) return;
     const rp = rpv.object;
-    const rt = field(rp, "rope_type") orelse return;
+    const rt = field(rp, "rope_type") orelse field(rp, "type") orelse return;
     if (!(rt == .string and std.mem.eql(u8, rt.string, "yarn"))) return;
     try readU32If(rp, "original_max_position_embeddings", &c.yarn_orig_max_pos);
     if (c.yarn_orig_max_pos == 0) return error.YarnRopeNeedsOriginalMaxPos;
@@ -967,7 +967,26 @@ pub const tiny_text =
     \\ "indexer_budget":8,"indexer_compress_ratio":4,"eos_token_id":1,"max_position_embeddings":4096}
 ;
 
-test "qwen4_exp config: claims Qwen3.8-Flash-Next, Qwen4 and Qwen4-MoE in both spellings, nothing else" {
+pub const agnes_pack = @embedFile("../../fixtures/model-configs/agnes_pro-oq4e.json");
+
+test "qwen4_exp config: Agnes 3.1 Pro oQ4e uses the sparse fourth layer, YaRN and default thinking" {
+    const mem: fixture.MemDir = .{ .files = &.{} };
+    const d = mem.packDir();
+    for ([_][]const u8{ "agnes_pro", "agnes_pro_text" }) |mt|
+        try testing.expectEqual(abi.Claim.by_type, claims(.of(mt), .of(agnes_pack), &d));
+    const c = try parseOk(agnes_pack);
+    defer gpa.destroy(c);
+    defer if (c.scaling_overrides) |doc| gpa.free(doc);
+    try testing.expect(c.attnLayers() == 14 and c.isFullLayer(3) and !c.isFullLayer(2) and c.isFullLayer(55));
+    try testing.expect(c.ple_layer_idx == 1 and c.indexer_budget == 2048);
+    try testing.expect(c.rope_yarn and c.yarn_factor == 4 and c.yarn_orig_max_pos == 262144);
+    const p = facts(c);
+    try testing.expect(p.chat.thinking_default == .on and p.caps.images and p.caps.video);
+    try testing.expectEqual(@as(u32, 248044), c.ngram_eos);
+    try testing.expectEqualSlices(u32, &.{ 248046, 248044 }, p.shell.eos[0..p.shell.eos_count]);
+}
+
+test "qwen4_exp config: claims its families in both spellings, nothing else" {
     const none: fixture.MemDir = .{ .files = &.{} };
     const d = none.packDir();
     for (model_types) |t| try testing.expectEqual(abi.Claim.by_type, claims(.of(t), .of("{}"), &d));
