@@ -67,10 +67,66 @@ pub fn gdnKernelSource(comptime vectorized: bool, comptime capture_seq: bool) [:
 
 const GdnOpsResult = struct { y: mlx.mlx_array, state: mlx.mlx_array, state_seq: mlx.mlx_array };
 
+/// Fused `mlx_fast_gated_delta_update` for decode-width (T == 1) scalar-gate
+/// GPU steps without capture. On non-Metal GPU backends (Vulkan), this routes
+/// into MLX's native gated-delta primitive instead of composing the full
+/// broadcast + 2 MiB f32 state read/write chain per layer.
+fn gdnRecurFast(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, g: mlx.mlx_array, beta: mlx.mlx_array, state_in: mlx.mlx_array, vectorized: bool, capture: bool, out_dtype: mlx.mlx_dtype) !?GdnOpsResult {
+    if (vectorized or capture) return null;
+    if (!mlx.streamOnGpuDevice(s) or mlx.noGpuBackend() or mlx.virtualGpu()) return null;
+    const q_dt = mlx.mlx_array_dtype(q);
+    if (q_dt != out_dtype) return null;
+    if (q_dt != .bfloat16 and q_dt != .float16 and q_dt != .float32) return null;
+    if (mlx.mlx_array_dtype(k) != q_dt or mlx.mlx_array_dtype(v) != q_dt) return null;
+    const g_dt = mlx.mlx_array_dtype(g);
+    const beta_dt = mlx.mlx_array_dtype(beta);
+    const state_dt = mlx.mlx_array_dtype(state_in);
+    if (state_dt != .float32 and state_dt != .bfloat16) return null;
+    if (g_dt != .bfloat16 and g_dt != .float32) return null;
+    if (beta_dt != .bfloat16 and beta_dt != .float32) return null;
+    const qs = mlx.getShape(q);
+    const vs = mlx.getShape(v);
+    const gs = mlx.getShape(g);
+    const bs = mlx.getShape(beta);
+    const ss = mlx.getShape(state_in);
+    if (qs.len != 4 or vs.len != 4 or gs.len != 3 or bs.len != 3 or ss.len != 4) return null;
+    if (qs[0] != 1 or qs[1] != 1) return null;
+    const dk = qs[3];
+    const dv = vs[3];
+    const hk = qs[2];
+    const hv = vs[2];
+    if (dk != 128 or dv != 128 or hk <= 0 or hv <= 0 or @rem(hv, hk) != 0) return null;
+    if (vs[0] != 1 or vs[1] != 1 or gs[0] != 1 or gs[1] != 1 or gs[2] != hv) return null;
+    if (bs[0] != 1 or bs[1] != 1 or bs[2] != hv) return null;
+    if (ss[0] != 1 or ss[1] != hv or ss[2] != dv or ss[3] != dk) return null;
+    const fast_fn = mlx.fastGatedDeltaUpdate() orelse return null;
+
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    const rc = fast_fn(&outs, q, k, v, g, beta, state_in, .{ .ctx = null }, s);
+    if (rc != 0 or mlx.mlx_vector_array_size(outs) != 2) return null;
+
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    var st = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(st);
+    try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&st, outs, 1));
+    // MLX's primitive always returns the state in f32; the SSM slot's declared
+    // dtype (bf16 for Qwen3.8) is a cache-layout contract, so cast it back.
+    if (mlx.mlx_array_dtype(st) == state_dt) return .{ .y = y, .state = st, .state_seq = .{ .ctx = null } };
+    var st_cast = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(st_cast);
+    try mlx.check(mlx.mlx_astype(&st_cast, st, state_dt, s));
+    _ = mlx.mlx_array_free(st);
+    return .{ .y = y, .state = st_cast, .state_seq = .{ .ctx = null } };
+}
+
 /// The `gated_delta_step` recurrence as MLX ops, one step per token, for GPUs
-/// that run no Metal kernels (CUDA). Same contract and f32 state math as the
-/// kernel; `state_seq` ([T,B,Hv,Dv,Dk], every step) only when `capture`.
+/// that run no Metal kernels (CUDA, Vulkan). Same contract and f32 state math
+/// as the kernel; `state_seq` ([T,B,Hv,Dv,Dk], every step) only when `capture`.
 pub fn gdnRecurOps(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, g: mlx.mlx_array, beta: mlx.mlx_array, state_in: mlx.mlx_array, vectorized: bool, capture: bool, out_dtype: mlx.mlx_dtype) !GdnOpsResult {
+    if (try gdnRecurFast(s, q, k, v, g, beta, state_in, vectorized, capture, out_dtype)) |fast| return fast;
     const qs = mlx.getShape(q);
     const vs = mlx.getShape(v);
     const b = qs[0];
@@ -582,6 +638,86 @@ pub fn gdnSetGrid(config: mlx.mlx_fast_metal_kernel_config, route: GdnRoute, dv:
 }
 
 // ── tests ──
+
+test "gdnRecurFast matches the op-chain recurrence on scalar decode" {
+    if (!mlx.streamOnGpuDevice(mlx.gpuStream()) or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.fastGatedDeltaUpdate() == null) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const B: c_int = 1;
+    const T: c_int = 1;
+    const Hk: c_int = 16;
+    const Hv: c_int = 32;
+    const Dk: c_int = 128;
+    const Dv: c_int = 128;
+    const R = struct {
+        fn arr(st: mlx.mlx_stream, seed: u64, shape: []const c_int, scale: f32, sig: bool, dt: mlx.mlx_dtype) !mlx.mlx_array {
+            var key = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(key);
+            try mlx.check(mlx.mlx_random_key(&key, seed));
+            var raw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(raw);
+            try mlx.check(mlx.mlx_random_normal(&raw, shape.ptr, shape.len, .float32, 0, scale, key, st));
+            var cur = raw;
+            var cast: mlx.mlx_array = .{ .ctx = null };
+            defer if (cast.ctx != null) {
+                _ = mlx.mlx_array_free(cast);
+            };
+            if (dt != .float32) {
+                cast = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_astype(&cast, raw, dt, st));
+                cur = cast;
+            }
+            var b: mlx.mlx_array = .{ .ctx = null };
+            defer if (b.ctx != null) {
+                _ = mlx.mlx_array_free(b);
+            };
+            if (sig) {
+                b = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_sigmoid(&b, cur, st));
+                cur = b;
+            }
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_set(&out, cur));
+            return out;
+        }
+    };
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const cases = [_]struct { st_dt: mlx.mlx_dtype, g_dt: mlx.mlx_dtype, b_dt: mlx.mlx_dtype, tol: f32 }{
+        .{ .st_dt = .float32, .g_dt = .float32, .b_dt = .float32, .tol = 1e-4 },
+        .{ .st_dt = .bfloat16, .g_dt = .bfloat16, .b_dt = .bfloat16, .tol = 2e-2 },
+        .{ .st_dt = .bfloat16, .g_dt = .float32, .b_dt = .bfloat16, .tol = 2e-2 },
+    };
+    for (cases, 0..) |case, ci| {
+        const base: u64 = 100 + 10 * ci;
+        const q = try R.arr(s, base + 1, &.{ B, T, Hk, Dk }, 0.1, false, .bfloat16);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try R.arr(s, base + 2, &.{ B, T, Hk, Dk }, 0.1, false, .bfloat16);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try R.arr(s, base + 3, &.{ B, T, Hv, Dv }, 1, false, .bfloat16);
+        defer _ = mlx.mlx_array_free(v);
+        const g = try R.arr(s, base + 4, &.{ B, T, Hv }, 1, true, case.g_dt);
+        defer _ = mlx.mlx_array_free(g);
+        const beta = try R.arr(s, base + 5, &.{ B, T, Hv }, 1, true, case.b_dt);
+        defer _ = mlx.mlx_array_free(beta);
+        const state = try R.arr(s, base + 6, &.{ B, Hv, Dv, Dk }, 0.1, false, case.st_dt);
+        defer _ = mlx.mlx_array_free(state);
+
+        const got = (try gdnRecurFast(s, q, k, v, g, beta, state, false, false, .bfloat16)) orelse return error.Declined;
+        defer for ([_]mlx.mlx_array{ got.y, got.state, got.state_seq }) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        const ref = try gdnRecurOps(cpu, q, k, v, g, beta, state, false, false, .bfloat16);
+        defer for ([_]mlx.mlx_array{ ref.y, ref.state, ref.state_seq }) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        try std.testing.expect(try attn256MaxDiff(got.y, ref.y, s) < case.tol);
+        try std.testing.expect(try attn256MaxDiff(got.state, ref.state, s) < case.tol);
+        try std.testing.expectEqual(case.st_dt, mlx.mlx_array_dtype(got.state));
+        try std.testing.expectEqual(mlx.mlx_array_dtype(q), mlx.mlx_array_dtype(got.y));
+    }
+}
 
 test "gdnRecurCuda matches the op-chain recurrence and is no worse against f64 truth (scalar and per-channel gates, with capture)" {
     if (!mlx.cudaAvailable()) return error.SkipZigTest;

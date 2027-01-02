@@ -634,6 +634,42 @@ pub extern "c" fn mlx_fast_rope(res: *mlx_array, x: mlx_array, dims: c_int, trad
 pub extern "c" fn mlx_fast_rope_dynamic(res: *mlx_array, x: mlx_array, dims: c_int, traditional: bool, base: mlx_optional_float, scale: f32, offset: mlx_array, freqs: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_fast_scaled_dot_product_attention(res: *mlx_array, queries: mlx_array, keys: mlx_array, values: mlx_array, scale: f32, mask_mode: [*:0]const u8, mask_arr: mlx_array, sinks: mlx_array, force_fused: bool, s: mlx_stream) c_int;
 
+pub const GatedDeltaUpdateFn = *const fn (
+    res: *mlx_vector_array,
+    queries: mlx_array,
+    keys: mlx_array,
+    values: mlx_array,
+    gates: mlx_array,
+    beta_: mlx_array,
+    initial_state: mlx_array,
+    mask: mlx_array,
+    s: mlx_stream,
+) callconv(.c) c_int;
+
+const FastGatedDelta = struct {
+    looked: bool = false,
+    func: ?GatedDeltaUpdateFn = null,
+};
+pub const fast_gated_delta_shared = @import("../sdk/util/shared.zig").Shared(FastGatedDelta, "mlx_fast_gated_delta", .{}, @This());
+
+/// Resolves `mlx_fast_gated_delta_update` from the loaded `libmlxc` once per
+/// process (`null` when a build omits it). Resolving lazily keeps builds without
+/// that symbol linkable and lets non-Metal GPU backends (Vulkan) route scalar
+/// single-step GDN recurrence into MLX's fused primitive.
+pub fn fastGatedDeltaUpdate() ?GatedDeltaUpdateFn {
+    if (comptime builtin.os.tag == .windows) return null;
+    const st = fast_gated_delta_shared.get();
+    if (!st.looked) {
+        st.looked = true;
+        if (std.c.dlopen(null, .{ .LAZY = true })) |self| {
+            if (std.c.dlsym(self, "mlx_fast_gated_delta_update")) |f| {
+                st.func = @ptrCast(@alignCast(f));
+            }
+        }
+    }
+    return st.func;
+}
+
 // ── Vector of strings (for custom metal kernels) ──
 pub const mlx_vector_string = extern struct { ctx: ?*anyopaque = null };
 pub extern "c" fn mlx_vector_string_new() mlx_vector_string;
